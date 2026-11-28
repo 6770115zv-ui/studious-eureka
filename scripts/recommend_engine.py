@@ -674,8 +674,10 @@ def walk_items(obj, out_vids, out_toks):
                     for p in (int(x) for x in dur_txt.split(":") if x.isdigit()): dur_sec = dur_sec * 60 + p
                 ch_runs = ((vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText") or {}).get("runs") or [])
                 ch_id = next(((((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "") for ri in ch_runs if (((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "").startswith("UC")), "")
-                is_lv = any(str(((b.get("metadataBadgeRenderer") or {}).get("style") or "")).endswith("LIVE_NOW") or str(((b.get("metadataBadgeRenderer") or {}).get("label") or "")).upper() == "LIVE" for b in (vr.get("badges") or []) if isinstance(b, dict)) or (dur_sec == 0 and any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)))
-                out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv})
+                _bdgs = [b.get("metadataBadgeRenderer") or {} for b in (vr.get("badges") or []) if isinstance(b, dict)]
+                is_lv = any(str(b.get("style") or "").endswith("LIVE_NOW") or str(b.get("label") or "").upper() == "LIVE" for b in _bdgs) or (dur_sec == 0 and any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)))
+                is_mem = any("MEMBERS_ONLY" in str(b.get("style") or "").upper() or any(k in str(b.get("label") or "").lower() for k in ("members only", "members first", "לחברים בלבד", "solo para miembros")) for b in _bdgs)
+                out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv, "is_members_only": is_mem})
         lvm = obj.get("lockupViewModel")
         if isinstance(lvm, dict) and lvm.get("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO":
             vid = str(lvm.get("contentId") or "")
@@ -1235,7 +1237,7 @@ for idx_pos, e in enumerate(raw):
         "published_rel": str(e.get("published_rel") or ""), "max_height": 0, "orig_pos": idx_pos,
         "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub")),
         "matched_date_op": bool(e.get("matched_date_op")), "duration": int(e.get("duration") or 0),
-        "is_live": bool(e.get("is_live")),
+        "is_live": bool(e.get("is_live")), "is_members_only": bool(e.get("is_members_only")),
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
     })
 
@@ -1342,6 +1344,8 @@ def enrich(c):
                 if vd.get("viewCount"): c["views"] = max(int(c.get("views") or 0), int(vd["viewCount"]))
                 if vd.get("lengthSeconds") and not c["duration"]: c["duration"] = int(vd["lengthSeconds"])
                 if vd.get("isLive") is True or (vd.get("isLiveContent") and int(vd.get("lengthSeconds") or 0) == 0): c["is_live"] = True
+                _ps_rsn = str((pd.get("playabilityStatus") or {}).get("reason") or "").lower()
+                if any(k in _ps_rsn for k in ("members-only", "channel's members", "join this channel")): c["is_members_only"] = True
                 if vd.get("author"): c["channel"] = str(vd["author"]).strip()
                 if vd.get("title"): c["title"] = str(vd["title"]).strip()
                 dt = parse_dt(mf.get("publishDate") or mf.get("uploadDate") or "")
