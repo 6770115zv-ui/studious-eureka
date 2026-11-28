@@ -1612,6 +1612,8 @@ HE_POST = [
     ('תקציר מורחבת', "תקציר מורחב"),
     (r'\[הדגשות\]', "[תקציר]"),
     ('גול גדול של CBS Sports', "CBS Sports Golazo"),
+    (r'רף שני|שניות\s+rfef|קבוצה שנייה\s+rfef', "סגונדה RFEF"),
+    (r"חיי\s+ג['’]והן\s+קרויף", "שידור חי מיוהאן קרויף"),
     ('ב-פליק', "בפליק"),
 ]
 KEEP_CAPS = {"FC", "CF", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
@@ -1640,6 +1642,12 @@ def _protect_terms_latin(s: str) -> str:
         (r"\b(?:partido\s+completo|partido\s+entero|partit\s+complet|full\s+match)\b", "XFULLMATCHX"),
         (r"\bextended\s+highlights\b", "XEXTHLX"),
         (r"\bcbs\s+sports\s+golazo\b", "XCBSGOLAZOX"),
+        (r"\bterrassa(?:\s+fc)?\b", "XTERRASSAX"),
+        (r"\b(?:segunda|2[ªa]?)\s*(?:rfef|federaci[oó]n)\b", "X2RFEFX"),
+        (r"\b(?:primera|1[ªa]?)\s*(?:rfef|federaci[oó]n)\b", "X1RFEFX"),
+        (r"\b(?:estadi\s+)?johan\s+cruyff\b", "XCRUYFFX"),
+        (r"\b(?:en\s+directo|en\s+vivo)\b", "XLIVESTRX"),
+        (r"\b(?:jornada|matchday)\b", "XMATCHDAYX"),
     ):
         s = re.sub(pat, tok, s, flags=re.I)
     return s
@@ -1653,6 +1661,12 @@ def _restore_terms_he(s: str) -> str:
         ("XFULLMATCHX", "משחק מלא"),
         ("XEXTHLX", "תקציר מורחב"),
         ("XCBSGOLAZOX", "CBS Sports Golazo"),
+        ("XTERRASSAX", "טראסה"),
+        ("X2RFEFX", "סגונדה RFEF"),
+        ("X1RFEFX", "פרימרה RFEF"),
+        ("XCRUYFFX", "יוהאן קרויף"),
+        ("XLIVESTRX", "שידור חי"),
+        ("XMATCHDAYX", "מחזור"),
     ):
         s = re.sub(tok, rep, s, flags=re.I)
     return polish_he(s)
@@ -1745,16 +1759,40 @@ def fetch_sharp_webp_thumb(item):
 def enrich_final_details(c):
     if c.get("short_desc") is not None and c.get("sub_langs") is not None and c.get("max_height"):
         return
+    sess = get_sess()
+    vr_payload = {
+        "context": {"client": {"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"}},
+        "videoId": c["id"],
+    }
+    vr_hdrs = {"Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"}
+    pd = None
     try:
-        r = _yt_post("player", {"videoId": c["id"]}, sess=get_sess(), timeout=8)
-        if r.status_code != 200:
+        rv = sess.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers=vr_hdrs, json=vr_payload, timeout=7)
+        if rv.status_code == 200:
+            pj = rv.json()
+            if str((pj.get("playabilityStatus") or {}).get("status") or "") == "OK" or (pj.get("captions") or pj.get("videoDetails")):
+                pd = pj
+    except Exception:
+        pass
+    if pd is None:
+        try:
+            r = _yt_post("player", {"videoId": c["id"]}, sess=sess, timeout=7)
+            if r.status_code == 200:
+                pd = r.json()
+        except Exception:
             return
-        pd = r.json()
+    if not isinstance(pd, dict):
+        return
+    try:
+        ps = pd.get("playabilityStatus") or {}
+        ps_ok = str(ps.get("status") or "") == "OK"
         vd = pd.get("videoDetails") or {}
         if vd.get("shortDescription") and not c.get("short_desc"):
             c["short_desc"] = str(vd["shortDescription"]).strip()[:1200]
         if vd.get("lengthSeconds") and not c.get("duration"):
             c["duration"] = int(vd["lengthSeconds"])
+        if vd.get("isLive") is True or (vd.get("isLiveContent") and int(vd.get("lengthSeconds") or 0) == 0):
+            c["is_live"] = True
         tracks = (((pd.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or [])
         langs = []
         for tr in tracks:
@@ -1762,7 +1800,8 @@ def enrich_final_details(c):
             if lc and lc not in langs:
                 langs.append(lc)
         langs.sort(key=lambda x: (0 if x.startswith(("he", "iw")) else (1 if x.startswith("en") else 2)))
-        c["sub_langs"] = langs[:5]
+        if langs or ps_ok:
+            c["sub_langs"] = langs[:5]
         fmts = (pd.get("streamingData") or {}).get("adaptiveFormats") or []
         if fmts and not c.get("max_height"):
             c["max_height"] = max((int(f.get("height") or 0) for f in fmts), default=0)
