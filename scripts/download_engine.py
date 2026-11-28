@@ -655,7 +655,7 @@ else:
             fl += ["--split-chapters"]
         return fl
 
-    extra_args = ["--force-ipv4", "--no-mtime", "--js-runtimes", "deno", "--sleep-requests", "0.5", "--http-chunk-size", "10M", "--socket-timeout", "25"] + _shared_dl_flags()
+    extra_args = ["--force-ipv4", "--no-mtime", "--js-runtimes", "deno", "--sleep-requests", "0.5", "--http-chunk-size", "10M", "--socket-timeout", "15"] + _shared_dl_flags()
     px_extra_args = ["--force-ipv4", "--no-mtime", "--js-runtimes", "deno", "--http-chunk-size", "4M"] + _shared_dl_flags()
     pot_ep = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
 
@@ -681,7 +681,7 @@ else:
     def _build_ytdlp_cmd(args, strict_hd, prefer_hls, cur_url):
         return [
             "python3", "-m", "yt_dlp", "--ignore-config", "--rm-cache-dir", "--write-info-json",
-            "--ffmpeg-location", "/usr/bin/ffmpeg", "--retries", "8", "--fragment-retries", "8", "--file-access-retries", "5",
+            "--ffmpeg-location", "/usr/bin/ffmpeg", "--retries", "4", "--fragment-retries", "4", "--file-access-retries", "3",
             "-o", "/tmp/stage/%(title).150B [%(id)s].%(ext)s",
         ] + args + get_fmt_args(strict_hd, prefer_hls) + extra_args + [cur_url]
 
@@ -1286,6 +1286,46 @@ else:
                     combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
                     low_comb = combined_out.lower()
 
+            trunc_err = ""
+            if media_files and (not is_audio) and len(media_files) == 1:
+                ij_files = [p for p in s_files if p.name.endswith(".info.json")]
+                ij_data = {}
+                if ij_files:
+                    try: ij_data = json.loads(ij_files[0].read_text(encoding="utf-8", errors="replace"))
+                    except Exception: ij_data = {}
+                exp_dur = float(ij_data.get("duration") or 0)
+                is_live_now = bool(ij_data.get("is_live")) or str(ij_data.get("live_status") or "") == "is_live" or ("source/yt_live_broadcast" in low_comb)
+                saw_demux_err = any(k in low_comb for k in ("error during demuxing: server returned 429", "error during demuxing: server returned 403", "server returned 429 too many requests"))
+                _, act_dur, _ = inspect_media_quality(media_files[0])
+                if is_live_now and (saw_demux_err or (act_dur > 0 and act_dur < 300)):
+                    print(f">>> LIVE STREAM TRUNCATED ({int(act_dur)}s, demux_err={saw_demux_err}) — retrying from start (--live-from-start, 4 frags)!", flush=True)
+                    _reset_stage()
+                    live_args = [a for i_a, a in enumerate(args) if a != "--concurrent-fragments" and (i_a == 0 or args[i_a - 1] != "--concurrent-fragments")]
+                    live_cmd = _build_ytdlp_cmd(live_args + ["--live-from-start", "--hls-use-mpegts", "--concurrent-fragments", "4"], strict_hd, prefer_hls, cur_url)
+                    try:
+                        proc_lv = subprocess.run(live_cmd, capture_output=True, text=True, timeout=1080, check=False)
+                        for st_t in (proc_lv.stdout, proc_lv.stderr):
+                            if st_t: print(_safe_log_tail(st_t, 1400), flush=True)
+                        lv_comb = ((proc_lv.stdout or "") + "\n" + (proc_lv.stderr or "")).lower()
+                        s_files, media_files = _stage_media()
+                        if media_files:
+                            _, lv_dur, _ = inspect_media_quality(media_files[0])
+                            if lv_dur < 180 and ("429" in lv_comb or "error during demuxing" in lv_comb):
+                                trunc_err = f"שידור חי פעיל נקטע ב-429 אחרי {int(lv_dur)} שנ' — נסה שוב או המתן לסיום השידור"
+                                media_files = []
+                            else:
+                                label = f"{label} [Live-From-Start {int(lv_dur)}s]"
+                        else:
+                            trunc_err = "שידור חי פעיל נכשל בהורדה מההתחלה (429/HLS)"
+                    except subprocess.TimeoutExpired:
+                        s_files, media_files = _stage_media()
+                        if not media_files:
+                            trunc_err = "שידור חי פעיל חרג מזמן ההקלטה (18 דק')"
+                elif (not is_live_now) and (not clip_start) and (not clip_end) and (not sb) and exp_dur >= 120 and act_dur > 0 and act_dur < exp_dur * 0.85:
+                    print(f">>> TRUNCATED VOD DETECTED ({int(act_dur)}s / {int(exp_dur)}s) — rejecting partial file!", flush=True)
+                    trunc_err = f"truncated_vod_{int(act_dur)}s/{int(exp_dur)}s"
+                    media_files = []
+
             if media_files:
                 downloaded_media_for_url = _commit_stage(s_files) or downloaded_media_for_url
                 att_sec = round(time.time() - t_att, 1)
@@ -1297,7 +1337,7 @@ else:
 
             att_sec = round(time.time() - t_att, 1)
             err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if "ERROR:" in ln or "HTTP Error 403" in ln]
-            short_err = (err_lines[-1][:140] if err_lines else f"exit={proc.returncode}")
+            short_err = trunc_err or (err_lines[-1][:140] if err_lines else f"exit={proc.returncode}")
             telemetry["attempts"].append({"n": att_idx, "label": label, "ok": False, "sec": att_sec, "err": short_err})
 
             if (not il_geo_blocked) and ("sign in to confirm" not in low_comb) and ("available in your country" not in low_comb):
@@ -1308,7 +1348,7 @@ else:
                     break
 
             is_final_retry = bool(re.search(r"-r[5-9]\d*$", req_id))
-            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available")))
+            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429", "Connection timed out after", "Address family for hostname not supported", "Failed to resolve", "Server returned 429 Too Many Requests")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available")) or bool(trunc_err))
             if is_api_403:
                 api_403_fails += 1
             if (not has_custom_px) and (not il_geo_blocked) and (not is_final_retry) and api_403_fails >= 2:
@@ -1854,7 +1894,7 @@ if cloud_only_flag:
 telemetry["total_cloud_sec"] = round(time.time() - t_job_start, 1)
 telemetry["file_mb"] = file_mb
 notes = json.dumps({
-    "v": 24.2, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
+    "v": 24.3, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
     "subs_verified": subs_verified_flag, "subs_detail": subs_detail_msg, "split_join": split_join_meta,
     "email_status": email_sent_status, "drive_status": drive_status, "drive_url_enc": drive_url_enc,
     "drive_only": is_cloud_only_done, "cloud_only": is_cloud_only_done,
