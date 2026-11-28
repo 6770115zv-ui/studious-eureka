@@ -675,7 +675,7 @@ def walk_items(obj, out_vids, out_toks):
                 ch_runs = ((vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText") or {}).get("runs") or [])
                 ch_id = next(((((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "") for ri in ch_runs if (((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "").startswith("UC")), "")
                 _bdgs = [b.get("metadataBadgeRenderer") or {} for b in (vr.get("badges") or []) if isinstance(b, dict)]
-                is_lv = any(str(b.get("style") or "").endswith("LIVE_NOW") or str(b.get("label") or "").upper() == "LIVE" for b in _bdgs) or (dur_sec == 0 and any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)))
+                is_lv = any("LIVE_NOW" in str(b.get("style") or "").upper() or str(b.get("label") or "").strip().lower() in ("live", "en directo", "שידור חי", "בשידור חי") for b in _bdgs) or (dur_sec == 0 and (any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)) or any(k in str(vc_txt or "").lower() for k in ("watching", "צופים", "usuarios", "viendo"))))
                 is_mem = any("MEMBERS_ONLY" in str(b.get("style") or "").upper() or any(k in str(b.get("label") or "").lower() for k in ("members only", "members first", "לחברים בלבד", "solo para miembros")) for b in _bdgs)
                 out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv, "is_members_only": is_mem})
         lvm = obj.get("lockupViewModel")
@@ -915,6 +915,8 @@ def fetch_channel_vids(base_url: str, uc_id: str, ch_title: str, sort_mode: str,
         if playlist_mode == "uulp" and collected: return collected
     if uc_id and len(collected) < target_count:
         add_items(fetch_playlist_browse("VLUU" + uc_id[2:], ch_title, uc_id, max(35, min(85, (target_count // 25) + 15)), max(target_count, 800)))
+    if uc_id and playlist_mode == "auto":
+        add_items(fetch_channel_tab_browse(uc_id, "EgdzdHJlYW1z8gYECgJ6AA==", ch_title, 2, 40))
     if uc_id and not collected:
         add_items(fetch_channel_tab_browse(uc_id, "EgZ2aWRlb3PyBgQKAjoA", ch_title, 18, target_count))
         if len(collected) < 30:
@@ -1095,10 +1097,16 @@ def fetch_recent_digest_for_channel(ch_tuple):
                 v["source_q"] = c_name
                 out_v.append(v)
     if c_uc:
-        _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=4, target_count=per_ch_cap))
-        _add(fetch_channel_tab_browse(c_uc, "EgdzdHJlYW1z8gYECgJ6AA==", c_name, max_pages=2, target_count=max(25, per_ch_cap // 2)))
-        if not out_v:
-            _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=3, target_count=per_ch_cap))
+        if playlist_mode == "streams":
+            _add(fetch_channel_tab_browse(c_uc, "EgdzdHJlYW1z8gYECgJ6AA==", c_name, max_pages=4, target_count=per_ch_cap))
+            if not out_v and c_base:
+                _add(fetch_yt_json(f"{c_base}/streams", str(per_ch_cap), c_uc, c_name))
+        else:
+            _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=4, target_count=per_ch_cap))
+            if playlist_mode != "uu_all":
+                _add(fetch_channel_tab_browse(c_uc, "EgdzdHJlYW1z8gYECgJ6AA==", c_name, max_pages=2, target_count=max(25, per_ch_cap // 2)))
+            if not out_v:
+                _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=3, target_count=per_ch_cap))
     if not out_v and c_name:
         _add(fetch_search(f'"{c_name}"', "CAI%3D", max(40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
     s_set = query_hits_map.setdefault(c_name, set())
@@ -1387,6 +1395,11 @@ if content_type == "full" and dur_filter == "all":
     full_only = [c for c in selected_pool if int(c.get("duration") or 0) >= 1500]
     if len(full_only) >= 5:
         selected_pool = full_only
+
+_today_ymd = datetime.date.today().strftime("%Y%m%d")
+for _c_lv in selected_pool:
+    if _c_lv.get("is_live") and not _c_lv.get("upload_date"):
+        _c_lv["upload_date"] = _today_ymd
 
 if digest_days > 0 and selected_pool:
     cutoff_ymd = (datetime.date.today() - datetime.timedelta(days=digest_days)).strftime("%Y%m%d")
