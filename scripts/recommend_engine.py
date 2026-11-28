@@ -749,22 +749,62 @@ direct_vid = extract_11char_id(channel_input, allow_bare=False) or extract_11cha
 seed_video, related_videos = None, []
 if direct_vid:
     try:
-        pr = _yt_post("player", {"videoId": direct_vid}, timeout=12)
-        vd = (pr.json().get("videoDetails") or {}) if pr.status_code == 200 else {}
-        if vd.get("videoId"):
-            seed_video = {"id": vd["videoId"], "title": vd.get("title") or direct_vid, "channel": vd.get("author") or "", "channel_id": vd.get("channelId") or "", "view_count": int(vd.get("viewCount") or 0), "duration": int(vd.get("lengthSeconds") or 0)}
+        s_title, s_ch, s_cid, s_views, s_dur = "", "", "", 0, 0
+        try:
+            pr = _yt_post("player", {"videoId": direct_vid}, timeout=10)
+            vd = (pr.json().get("videoDetails") or {}) if pr.status_code == 200 else {}
+            if vd.get("videoId"):
+                s_title, s_ch, s_cid = str(vd.get("title") or ""), str(vd.get("author") or ""), str(vd.get("channelId") or "")
+                s_views, s_dur = int(vd.get("viewCount") or 0), int(vd.get("lengthSeconds") or 0)
+        except Exception:
+            pass
+        try:
             rn = _yt_post("next", {"videoId": direct_vid}, timeout=12)
             if rn.status_code == 200:
+                nj = rn.json()
                 rv, rt = [], []
-                walk_items(rn.json(), rv, rt); related_videos.extend(rv)
+                walk_items(nj, rv, rt); related_videos.extend(rv)
+                res_c = ((((nj.get("contents") or {}).get("twoColumnWatchNextResults") or {}).get("results") or {}).get("results") or {}).get("contents") or []
+                for rc in res_c:
+                    if not isinstance(rc, dict): continue
+                    pi = rc.get("videoPrimaryInfoRenderer")
+                    if isinstance(pi, dict) and not s_title:
+                        s_title = "".join(str(x.get("text") or "") for x in ((pi.get("title") or {}).get("runs") or [])).strip() or str((pi.get("title") or {}).get("simpleText") or "").strip()
+                    si = rc.get("videoSecondaryInfoRenderer")
+                    if isinstance(si, dict):
+                        ow = (si.get("owner") or {}).get("videoOwnerRenderer") or {}
+                        if not s_ch:
+                            s_ch = "".join(str(x.get("text") or "") for x in ((ow.get("title") or {}).get("runs") or [])).strip()
+                        if not s_cid:
+                            bid = str(((ow.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "")
+                            if bid.startswith("UC"): s_cid = bid
+        except Exception:
+            pass
+        if not s_title:
+            try:
+                oe = requests.get(f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={direct_vid}&format=json", headers={"User-Agent": UA_STR}, timeout=6)
+                if oe.status_code == 200:
+                    oj = oe.json()
+                    s_title = str(oj.get("title") or "").strip()
+                    if not s_ch: s_ch = str(oj.get("author_name") or "").strip()
+            except Exception:
+                pass
+        if s_title or s_ch:
+            seed_video = {"id": direct_vid, "title": s_title or direct_vid, "channel": s_ch, "channel_id": s_cid, "view_count": s_views, "duration": s_dur}
             if is_similar:
-                query = f"{seed_video['channel']} {re.sub(r'\[[a-zA-Z0-9_-]{11}\]|\([^\)]*\)|\|.*', '', seed_video['title']).strip()}".strip()
+                cleaned_t = re.sub(r"\[[a-zA-Z0-9_-]{11}\]|\([^\)]*\)|\|.*", "", s_title).strip()
+                query = f"{s_ch} {cleaned_t}".strip() or cleaned_t or s_ch
                 channel_input = ""
             else:
-                if not channel_input and vd.get("channelId"): channel_input = f"https://www.youtube.com/channel/{vd['channelId']}"
+                if not channel_input and s_cid: channel_input = f"https://www.youtube.com/channel/{s_cid}"
                 if query == direct_vid or f"[{direct_vid}]" in query: query = ""
+        elif is_similar:
+            query = ""
+            channel_input = ""
     except Exception:
-        pass
+        if is_similar:
+            query = ""
+            channel_input = ""
 
 def resolve_channel(ch_raw: str):
     ch = ch_raw.strip()
@@ -880,21 +920,41 @@ def fetch_channel_vids(base_url: str, uc_id: str, ch_title: str, sort_mode: str,
         add_items(fetch_search(f'"{ch_title}"', "CAMSAhAB" if sort_mode == "views" else "", 120, uc_id, "" if ch_title.startswith("@") else ch_title))
     return collected
 
-def _gtrans_req(q_txt: str, tl: str = "iw", sl: str = "auto", clients=("gtx", "dict-chrome-ex"), timeout: int = 14) -> str:
+_gtrans_blocked = threading.Event()
+_gtrans_lock = threading.Lock()
+_gtrans_fail_streak = 0
+
+def _gtrans_req(q_txt: str, tl: str = "iw", sl: str = "auto", clients=("gtx", "dict-chrome-ex"), timeout: int = 7) -> str:
+    global _gtrans_fail_streak
+    if not q_txt or _gtrans_blocked.is_set():
+        return ""
     for cid in clients:
+        if _gtrans_blocked.is_set():
+            return ""
         try:
             r = requests.post(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": cid, "sl": sl, "tl": tl, "dt": "t", "dj": "1"},
                 data={"q": q_txt},
                 headers={"User-Agent": UA_STR, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
-                timeout=timeout,
+                timeout=min(timeout, 8),
             )
+            if r.status_code in (429, 403, 503) or "text/html" in (r.headers.get("content-type") or "").lower() or "/sorry" in (r.url or "").lower():
+                _gtrans_blocked.set()
+                print(f"Google Translate circuit breaker tripped (HTTP {r.status_code}) — skipping remaining server translations.", flush=True)
+                return ""
             if r.status_code == 200:
+                with _gtrans_lock:
+                    _gtrans_fail_streak = 0
                 tr = "".join(s.get("trans", "") for s in (r.json().get("sentences") or []) if "trans" in s).strip()
                 if tr: return tr
         except Exception:
-            pass
+            with _gtrans_lock:
+                _gtrans_fail_streak += 1
+                if _gtrans_fail_streak >= 3:
+                    _gtrans_blocked.set()
+                    print("Google Translate circuit breaker tripped (3 consecutive timeouts/errors).", flush=True)
+                    return ""
     return ""
 
 def gtrans_simple(txt: str, target_lang: str) -> str:
@@ -1537,6 +1597,10 @@ HE_POST = [
     ('מיומנויות ויעדים', "מהלכים ושערים"),
     ('חוות בארסה', "לה מאסיה"),
     ('ליגת הנוער של אופ["״]א', "ליגת האלופות לנוער"),
+    ('ליגת האלופות של אופ["״]א', "ליגת האלופות"),
+    ('תקציר מורחבת', "תקציר מורחב"),
+    (r'\[הדגשות\]', "[תקציר]"),
+    ('גול גדול של CBS Sports', "CBS Sports Golazo"),
     ('ב-פליק', "בפליק"),
 ]
 KEEP_CAPS = {"FC", "CF", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
@@ -1568,8 +1632,10 @@ def _restore_terms_he(s: str) -> str:
 
 def translate_one_pure_he(orig_s: str) -> str:
     prep = _protect_terms_latin(_decap_latin(orig_s))
+    if _gtrans_blocked.is_set():
+        return _restore_terms_he(prep)
     best = _restore_terms_he(_gtrans_req(prep, tl="iw", sl="auto") or prep)
-    if count_foreign_alpha(best) < 3:
+    if _gtrans_blocked.is_set() or count_foreign_alpha(best) < 3:
         return best
     guess = []
     if re.search("[\u0600-\u06FF]", prep): guess.append("ar")
@@ -1579,16 +1645,18 @@ def translate_one_pure_he(orig_s: str) -> str:
         if lg not in guess: guess.append(lg)
     best_sc = count_foreign_alpha(best)
     for sl in guess:
-        cand = _restore_terms_he(_gtrans_req(prep, tl="iw", sl=sl) or "")
+        if _gtrans_blocked.is_set(): break
+        cand = _restore_terms_he(_gtrans_req(prep, tl="iw", sl=sl, clients=("gtx",)) or "")
         if cand and count_foreign_alpha(cand) < best_sc:
             best, best_sc = cand, count_foreign_alpha(cand)
             if best_sc < 3: break
-    if best_sc >= 3:
+    if best_sc >= 3 and not _gtrans_blocked.is_set():
         rebuilt = best
         for m_sp in re.finditer("[A-Za-z\u00C0-\u024F][A-Za-z\u00C0-\u024F0-9\\s'’&.-]{2,}", best):
+            if _gtrans_blocked.is_set(): break
             sp = m_sp.group(0).strip()
             if count_foreign_alpha(sp) < 3: continue
-            tr_sp = _gtrans_req(_decap_latin(sp), tl="iw", sl=guess[0]) or _gtrans_req(_decap_latin(sp), tl="iw", sl="en")
+            tr_sp = _gtrans_req(_decap_latin(sp), tl="iw", sl=guess[0], clients=("gtx",)) or _gtrans_req(_decap_latin(sp), tl="iw", sl="en", clients=("gtx",))
             if tr_sp and count_foreign_alpha(tr_sp) < count_foreign_alpha(sp):
                 rebuilt = rebuilt.replace(sp, polish_he(tr_sp), 1)
         if count_foreign_alpha(rebuilt) < best_sc: best = polish_he(rebuilt)
