@@ -717,14 +717,30 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             dst = subs_dir / f"{clean_stem}.he.srt"
             dst.write_text(build_srt_string(_scale_cues_for_speed(clean_cues, apply_speed_scale)), encoding="utf-8")
             return dst, len(clean_cues), lang_code, f"כתוביות בעברית ({len(clean_cues)} שורות)"
-        he_cues = translate_cues_to_hebrew(clean_cues)
-        if (not he_cues) and track_url and "timedtext" in track_url and "tlang=" not in track_url:
+        def _try_yt_native_he():
+            if not (track_url and "timedtext" in track_url and "tlang=" not in track_url):
+                return None
             yt_he_txt, _ = _download_timedtext_url(track_url + ("&" if "?" in track_url else "?") + "tlang=iw")
-            if yt_he_txt:
-                yt_he_cues = _clip_cues_window(_parse_any_subtitle_payload(yt_he_txt))
-                if yt_he_cues and has_hebrew(" ".join(c[2] for c in yt_he_cues[:12])):
-                    he_cues = yt_he_cues
-                    print("Hebrew subtitle translation rescued via YouTube native tlang=iw!", flush=True)
+            if not yt_he_txt:
+                return None
+            yt_he_cues = _clip_cues_window(_parse_any_subtitle_payload(yt_he_txt))
+            if yt_he_cues and has_hebrew(" ".join(c[2] for c in yt_he_cues[:12])) and has_hebrew(" ".join(c[2] for c in yt_he_cues[-12:])):
+                return yt_he_cues
+            return None
+
+        he_cues = None
+        if len(clean_cues) > 700:
+            he_cues = _try_yt_native_he()
+            if he_cues:
+                print(f"Long subtitle ({len(he_cues)} cues) translated 100% via YouTube native tlang=iw (fast, zero 429)!", flush=True)
+        if not he_cues:
+            he_cues = translate_cues_to_hebrew(clean_cues)
+            tail_untranslated = bool(he_cues and len(he_cues) > 30 and not has_hebrew(" ".join(c[2] for c in he_cues[-12:])))
+            if (not he_cues) or gtrans_429_event.is_set() or tail_untranslated:
+                yt_full = _try_yt_native_he()
+                if yt_full:
+                    he_cues = yt_full
+                    print(f"Hebrew subtitle 100% completed via YouTube native tlang=iw ({len(he_cues)} cues, rescued from partial 429)!", flush=True)
         if he_cues:
             dst = subs_dir / f"{clean_stem}.he.srt"
             dst.write_text(build_srt_string(_scale_cues_for_speed(he_cues, apply_speed_scale)), encoding="utf-8")
@@ -2122,7 +2138,7 @@ if cloud_only_flag:
 telemetry["total_cloud_sec"] = round(time.time() - t_job_start, 1)
 telemetry["file_mb"] = file_mb
 notes = json.dumps({
-    "v": 24.5, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
+    "v": 24.6, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
     "subs_verified": subs_verified_flag, "subs_detail": subs_detail_msg, "split_join": split_join_meta,
     "email_status": email_sent_status, "drive_status": drive_status, "drive_url_enc": drive_url_enc,
     "drive_only": is_cloud_only_done, "cloud_only": is_cloud_only_done,
