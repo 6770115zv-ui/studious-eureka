@@ -674,7 +674,8 @@ def walk_items(obj, out_vids, out_toks):
                     for p in (int(x) for x in dur_txt.split(":") if x.isdigit()): dur_sec = dur_sec * 60 + p
                 ch_runs = ((vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText") or {}).get("runs") or [])
                 ch_id = next(((((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "") for ri in ch_runs if (((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "").startswith("UC")), "")
-                out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec})
+                is_lv = any(str(((b.get("metadataBadgeRenderer") or {}).get("style") or "")).endswith("LIVE_NOW") or str(((b.get("metadataBadgeRenderer") or {}).get("label") or "")).upper() == "LIVE" for b in (vr.get("badges") or []) if isinstance(b, dict)) or (dur_sec == 0 and any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)))
+                out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv})
         lvm = obj.get("lockupViewModel")
         if isinstance(lvm, dict) and lvm.get("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO":
             vid = str(lvm.get("contentId") or "")
@@ -1228,12 +1229,13 @@ for idx_pos, e in enumerate(raw):
     seen_ids.add(vid)
     cands.append({
         "id": vid, "title": title, "url": f"https://www.youtube.com/watch?v={vid}",
-        "channel": resolved_ch if channel_input else (e_ch or resolved_ch), "channel_id": e_cid,
+        "channel": (e_ch or resolved_ch) if (is_multi_channel or digest_days > 0 or not channel_input) else resolved_ch, "channel_id": e_cid,
         "views": parse_views_text(e.get("view_count") or 0), "likes": int(e.get("like_count") or 0),
         "upload_date": str(e.get("upload_date") or "").strip().replace("-", ""),
         "published_rel": str(e.get("published_rel") or ""), "max_height": 0, "orig_pos": idx_pos,
         "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub")),
         "matched_date_op": bool(e.get("matched_date_op")), "duration": int(e.get("duration") or 0),
+        "is_live": bool(e.get("is_live")),
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
     })
 
@@ -1339,6 +1341,7 @@ def enrich(c):
                 if vd.get("channelId"): c["channel_id"] = str(vd["channelId"]).strip()
                 if vd.get("viewCount"): c["views"] = max(int(c.get("views") or 0), int(vd["viewCount"]))
                 if vd.get("lengthSeconds") and not c["duration"]: c["duration"] = int(vd["lengthSeconds"])
+                if vd.get("isLive") is True or (vd.get("isLiveContent") and int(vd.get("lengthSeconds") or 0) == 0): c["is_live"] = True
                 if vd.get("author"): c["channel"] = str(vd["author"]).strip()
                 if vd.get("title"): c["title"] = str(vd["title"]).strip()
                 dt = parse_dt(mf.get("publishDate") or mf.get("uploadDate") or "")
@@ -1358,24 +1361,9 @@ if allowed_uc_ids:
 elif channel_input and resolved_ch and not resolved_ch.startswith("@"):
     matched_ch = [c for c in selected_pool if str(c.get("channel") or "").strip().lower() == resolved_ch.strip().lower()]
     if matched_ch: selected_pool = matched_ch
-if season_info:
+if season_info and digest_days == 0:
     s_min, s_max, _ = season_info
     selected_pool = [c for c in selected_pool if (s_min <= str(c.get("upload_date") or "") <= s_max) or (not c.get("upload_date") and c.get("matched_date_op"))]
-if digest_days > 0:
-    cutoff_ymd = (datetime.date.today() - datetime.timedelta(days=digest_days)).strftime("%Y%m%d")
-    for c_it in selected_pool:
-        if not c_it.get("upload_date") and c_it.get("published_rel"):
-            p_rel = parse_dt(c_it.get("published_rel"))
-            if p_rel: c_it["upload_date"] = p_rel
-    recent_filtered = [c for c in selected_pool if str(c.get("upload_date") or "") >= cutoff_ymd]
-    if len(recent_filtered) >= 3 or not selected_pool:
-        selected_pool = recent_filtered
-    else:
-        selected_pool.sort(key=lambda x: str(x.get("upload_date") or "00000000"), reverse=True)
-        selected_pool = selected_pool[:max(15, max_results)]
-    if not ai_strategy_he:
-        ai_strategy_he = f"נסרקו הפרקים והשידורים החדשים ביותר מ-{digest_days} הימים האחרונים מתוך הערוצים שנבחרו ({resolved_ch or channel_input}), ממוינים מהחדש לישן."
-
 
 def match_dur(c):
     d, tl = int(c.get("duration") or 0), str(c.get("title") or "").lower()
@@ -1391,6 +1379,25 @@ def match_dur(c):
 selected_pool = [c for c in selected_pool if match_dur(c)]
 if high_quality_only: selected_pool = [c for c in selected_pool if c.get("max_height", 0) >= 1080 or c.get("max_height", 0) == 0]
 if min_views > 0: selected_pool = [c for c in selected_pool if int(c.get("views") or 0) >= min_views]
+if content_type == "full" and dur_filter == "all":
+    full_only = [c for c in selected_pool if int(c.get("duration") or 0) >= 1500]
+    if len(full_only) >= 5:
+        selected_pool = full_only
+
+if digest_days > 0 and selected_pool:
+    cutoff_ymd = (datetime.date.today() - datetime.timedelta(days=digest_days)).strftime("%Y%m%d")
+    for c_it in selected_pool:
+        if not c_it.get("upload_date") and c_it.get("published_rel"):
+            p_rel = parse_dt(c_it.get("published_rel"))
+            if p_rel: c_it["upload_date"] = p_rel
+    recent_filtered = [c for c in selected_pool if str(c.get("upload_date") or "") >= cutoff_ymd]
+    if len(recent_filtered) >= 3:
+        selected_pool = recent_filtered
+    else:
+        selected_pool.sort(key=lambda x: str(x.get("upload_date") or "00000000"), reverse=True)
+        selected_pool = selected_pool[:max(15, max_results)]
+    if not ai_strategy_he:
+        ai_strategy_he = f"נסרקו הפרקים והשידורים החדשים ביותר מ-{digest_days} הימים האחרונים מתוך הערוצים שנבחרו ({resolved_ch or channel_input}), ממוינים מהחדש לישן."
 
 ai_status, used_models, ai_sent_by_q, ai_sent_total = "", [], {}, 0
 if filter_prompt:
@@ -1621,12 +1628,28 @@ def _decap_latin(s: str) -> str:
     return re.sub(r"\b[A-ZÀÈÌÒÙÁÉÍÓÚÑÇÜ]{2,}\b", lambda m: m.group(0) if m.group(0) in KEEP_CAPS else m.group(0).lower(), s)
 
 def _protect_terms_latin(s: str) -> str:
-    for pat, tok in ((r"\bhansi\s+flick\b", "XHFLICKX"), (r"\bflick\b", "XFLICKX"), (r"\bbar[cç]a\s+atl[eèé]tic\b", "XBATLETICX"), (r"\bman(?:chester)?\s+city\b", "XMANCITYX")):
+    for pat, tok in (
+        (r"\bhansi\s+flick\b", "XHFLICKX"),
+        (r"\bflick\b", "XFLICKX"),
+        (r"\bbar[cç]a\s+atl[eèé]tic\b", "XBATLETICX"),
+        (r"\bman(?:chester)?\s+city\b", "XMANCITYX"),
+        (r"\b(?:partido\s+completo|partido\s+entero|partit\s+complet|full\s+match)\b", "XFULLMATCHX"),
+        (r"\bextended\s+highlights\b", "XEXTHLX"),
+        (r"\bcbs\s+sports\s+golazo\b", "XCBSGOLAZOX"),
+    ):
         s = re.sub(pat, tok, s, flags=re.I)
     return s
 
 def _restore_terms_he(s: str) -> str:
-    for tok, rep in (("XHFLICKX", "האנזי פליק"), ("XFLICKX", "פליק"), ("XBATLETICX", "ברצלונה אתלטיק"), ("XMANCITYX", "מנצ'סטר סיטי")):
+    for tok, rep in (
+        ("XHFLICKX", "האנזי פליק"),
+        ("XFLICKX", "פליק"),
+        ("XBATLETICX", "ברצלונה אתלטיק"),
+        ("XMANCITYX", "מנצ'סטר סיטי"),
+        ("XFULLMATCHX", "משחק מלא"),
+        ("XEXTHLX", "תקציר מורחב"),
+        ("XCBSGOLAZOX", "CBS Sports Golazo"),
+    ):
         s = re.sub(tok, rep, s, flags=re.I)
     return polish_he(s)
 
@@ -2026,7 +2049,7 @@ ai_trace = {
     "queries": query_stats,
     "refinement_tips_he": ai_refinement_tips,
     "pipeline": {"raw_total": len(raw), "unique_cands": len(cands), "sent_to_ai": ai_sent_total, "ai_kept": len(selected_pool), "final_shown": len(pool), "elapsed_sec": round(time.time() - t_rec_start, 1)},
-    "prompts_summary": {"user_filter_rule": filter_prompt, "langs": search_langs, "content_type": content_type, "ranking_formula": "ai_score * 1.8 + log10(views + 1)" if sort_by == "relevance" else sort_by},
+    "prompts_summary": {"user_filter_rule": filter_prompt, "langs": search_langs, "content_type": content_type, "dur_filter": dur_filter, "season_filter": season_filter, "digest_days": digest_days, "hq_only": high_quality_only, "ranking_formula": "ai_score * 1.8 + log10(views + 1)" if sort_by == "relevance" else sort_by},
 }
 
 payload_bytes = json.dumps({
