@@ -925,7 +925,7 @@ else:
         return [
             "python3", "-m", "yt_dlp", "--ignore-config", "--rm-cache-dir", "--write-info-json",
             "--ffmpeg-location", "/usr/bin/ffmpeg", "--retries", "4", "--fragment-retries", "4", "--file-access-retries", "3",
-            "-o", "/tmp/stage/%(title).150B [%(id)s].%(ext)s",
+            "--trim-filenames", "140", "--windows-filenames", "-o", "/tmp/stage/%(title).100B [%(id)s].%(ext)s",
         ] + args + get_fmt_args(strict_hd, prefer_hls) + extra_args + [cur_url]
 
     def extract_vid_id(u: str) -> str:
@@ -1657,7 +1657,7 @@ else:
                     prof = ("ck+tv/safari-HLS", True, True, True, "youtube:player_client=tv,web_safari,mweb;fetch_pot=always", True, True) if (px_use_ck and has_ck) else ("clean+vr/ios-HD", False, False, False, "youtube:player_client=android_vr,ios;player_skip=webpage,configs", True, False)
                     prof_name, use_ck_now, use_imp, use_pot, client_arg, px_strict_hd, px_hls = prof
                     _reset_stage()
-                    px_cmd = ["python3", "-m", "yt_dlp", "--ignore-config", "--rm-cache-dir", "--write-info-json", "--proxy", px_url, "--ffmpeg-location", "/usr/bin/ffmpeg", "--concurrent-fragments", "2", "--socket-timeout", "12", "--retries", "2", "--fragment-retries", "2", "--newline", "--extractor-args", client_arg, "-o", "/tmp/stage/%(title).150B [%(id)s].%(ext)s"]
+                    px_cmd = ["python3", "-m", "yt_dlp", "--ignore-config", "--rm-cache-dir", "--write-info-json", "--proxy", px_url, "--ffmpeg-location", "/usr/bin/ffmpeg", "--concurrent-fragments", "2", "--socket-timeout", "12", "--retries", "2", "--fragment-retries", "2", "--newline", "--extractor-args", client_arg, "--trim-filenames", "140", "--windows-filenames", "-o", "/tmp/stage/%(title).100B [%(id)s].%(ext)s"]
                     if use_imp: px_cmd += ["--impersonate", "chrome"]
                     if use_pot: px_cmd += ["--extractor-args", pot_ep]
                     if use_ck_now and has_ck: px_cmd += ["--cookies", str(cookie_file)]
@@ -2138,7 +2138,7 @@ if cloud_only_flag:
 telemetry["total_cloud_sec"] = round(time.time() - t_job_start, 1)
 telemetry["file_mb"] = file_mb
 notes = json.dumps({
-    "v": 24.7, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
+    "v": 24.8, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
     "subs_verified": subs_verified_flag, "subs_detail": subs_detail_msg, "split_join": split_join_meta,
     "email_status": email_sent_status, "drive_status": drive_status, "drive_url_enc": drive_url_enc,
     "drive_only": is_cloud_only_done, "cloud_only": is_cloud_only_done,
