@@ -786,7 +786,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
     out_tmpl = f"/tmp/subs/{base_stem}.%(ext)s" if base_stem else "/tmp/subs/%(title).120B [%(id)s].%(ext)s"
     base_sub_cmd = [
         "python3", "-m", "yt_dlp", "--ignore-config", "--rm-cache-dir", "--force-ipv4",
-        "--skip-download", "--ignore-errors", "--sleep-requests", "1", "--js-runtimes", "deno",
+        "--skip-download", "--ignore-no-formats-error", "--ignore-errors", "--sleep-requests", "1", "--js-runtimes", "deno",
         "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
         "--sub-format", "vtt/srt/best", "-o", out_tmpl,
     ]
@@ -862,7 +862,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                 info = None
         if info is None:
             probe_cmd = [
-                "python3", "-m", "yt_dlp", "--ignore-config", "--force-ipv4", "--skip-download", "--no-playlist",
+                "python3", "-m", "yt_dlp", "--ignore-config", "--force-ipv4", "--skip-download", "--ignore-no-formats-error", "--no-playlist",
                 "--dump-single-json", "--js-runtimes", "deno",
                 "--extractor-args", sub_client_arg,
                 "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
@@ -915,7 +915,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
         it_confirmed_ok = False
         if not manual and not auto and vid_sub:
-            it_tracks, it_confirmed_ok, it_title, it_geo = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url, allow_geo_proxy=is_subs_only)
+            it_tracks, it_confirmed_ok, it_title, it_geo = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url, allow_geo_proxy=True)
             if isinstance(it_geo, dict) and it_geo.get("proxy_used") and not proxy_url:
                 proxy_url = it_geo["proxy_used"]
             if it_title and not detected_sub_title:
@@ -999,6 +999,14 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                 u_tk = direct_tracks.get(tk_k)
                 if u_tk and u_tk not in cand_urls:
                     cand_urls.append(u_tk)
+            if not cand_urls:
+                for u_any in direct_tracks.values():
+                    if isinstance(u_any, str) and "timedtext" in u_any:
+                        u_base = re.sub(r"([?&])tlang=[^&]+&?", r"\1", u_any).rstrip("?&")
+                        sep_a = "&" if "?" in u_base else "?"
+                        cand_urls.append(u_base + sep_a + "tlang=iw")
+                        cand_urls.append(u_base + sep_a + "tlang=he")
+                        break
             for u_he in cand_urls:
                 yt_he_txt, _ = _download_timedtext_url(u_he)
                 if not yt_he_txt:
@@ -1137,6 +1145,8 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                     return [dst_f], lbl
     if vid_sub and not is_pl_sub:
         tr_cues, tr_title = _fetch_get_transcript_cues(vid_sub, ck_dict, proxy_url)
+        if not tr_cues:
+            print("Layer 5 get_transcript: no transcript available for this video.", flush=True)
         if tr_cues:
             if tr_title and not detected_sub_title:
                 detected_sub_title = tr_title
@@ -1310,7 +1320,7 @@ else:
         if not vid:
             return "", "", 0.0, None
         proxies = {"http": px, "https": px} if px else None
-        last_st, last_rsn, last_meta = "", "", None
+        last_st, last_rsn, last_meta, unsized_fallback = "", "", None, None
         for cl_idx, cname in enumerate(("ANDROID_VR", "IOS", "WEB")):
             if test_stream and px and cl_idx == 2 and last_st.startswith(("STREAM_", "OK_NO_STREAM")):
                 break
@@ -1335,7 +1345,19 @@ else:
                         continue
                     if test_stream and px:
                         adap_sized = bool(best_v and best_a and int(best_v.get("contentLength") or 0) > 0 and int(best_a.get("contentLength") or 0) > 0)
-                        probe_target, probe_mode = (best_a["url"], "adap") if (is_audio and best_a and int(best_a.get("contentLength") or 0) > 0) else ((best_v["url"], "adap") if adap_sized else ((hls_u, "hls") if hls_u else ((best_v["url"], "adap") if (best_v and best_a) else (best_mux["url"], "mux"))))
+                        mux_sized = bool(best_mux and best_mux.get("url") and int(best_mux.get("contentLength") or 0) > 0)
+                        if is_audio and best_a and int(best_a.get("contentLength") or 0) > 0:
+                            probe_target, probe_mode = best_a["url"], "adap"
+                        elif adap_sized:
+                            probe_target, probe_mode = best_v["url"], "adap"
+                        elif hls_u:
+                            probe_target, probe_mode = hls_u, "hls"
+                        elif mux_sized:
+                            probe_target, probe_mode = best_mux["url"], "mux"
+                        elif best_v and best_a:
+                            probe_target, probe_mode = best_v["url"], "adap_unsized"
+                        else:
+                            probe_target, probe_mode = best_mux["url"], "mux"
                         try:
                             ts = time.time()
                             hdr_s = {"User-Agent": ua_str, **({} if probe_mode == "hls" else {"Range": "bytes=0-131071"})}
@@ -1349,7 +1371,11 @@ else:
                                 sr.close()
                                 if got >= (600 if probe_mode == "hls" else 8192):
                                     kbps = round((got / 1024.0) / max(0.05, time.time() - ts), 1)
-                                    return "OK", f"{cname}:{probe_mode}:{kbps}KB/s", kbps, {"player_json": j_res, "ua": ua_str, "client": cname, "mode": probe_mode, "available_countries": avail_cc}
+                                    res_tuple = ("OK", f"{cname}:{probe_mode}:{kbps}KB/s", kbps, {"player_json": j_res, "ua": ua_str, "client": cname, "mode": probe_mode, "available_countries": avail_cc})
+                                    if probe_mode == "adap_unsized" and cl_idx == 0:
+                                        unsized_fallback = res_tuple
+                                        continue
+                                    return res_tuple
                             else:
                                 sr.close()
                                 last_st, last_rsn = f"STREAM_HTTP_{sr.status_code}", cname
@@ -1364,6 +1390,8 @@ else:
                 last_st, last_rsn = f"ERR_{type(ex).__name__}", str(ex)[:60]
                 if px:
                     break
+        if unsized_fallback is not None:
+            return unsized_fallback
         return last_st, last_rsn, 0.0, last_meta
 
     def _collect_proxy_candidates(countries_batch):
@@ -1728,7 +1756,12 @@ else:
             return None, f"audio_{a_err}"
 
         last_err = "no_stream"
-        if best_v and best_a and (int(best_v.get("contentLength") or 0) > 0 and int(best_a.get("contentLength") or 0) > 0 or not hls_u):
+        has_sized_adap = bool(best_v and best_a and int(best_v.get("contentLength") or 0) > 0 and int(best_a.get("contentLength") or 0) > 0)
+        has_sized_mux = bool(best_mux and best_mux.get("url") and int(best_mux.get("contentLength") or 0) > 0)
+        if (not has_sized_adap) and (not hls_u) and (not has_sized_mux):
+            print(f"  [DirectProxy] Skipping unsized post_live DASH (v_len={int((best_v or {}).get('contentLength') or 0)}, a_len={int((best_a or {}).get('contentLength') or 0)}, no HLS/mux) — switching to yt-dlp proxy.", flush=True)
+            return None, "unsized_post_live_dash"
+        if has_sized_adap:
             v_h = int(best_v.get("height") or 0)
             a_path, a_res, a_itag, a_len = _slot("aud", best_a)
             v_path, v_res, v_itag, v_len = _slot("vid", best_v)
@@ -2000,7 +2033,10 @@ else:
                             print(f"=== Success via Direct-Stream Proxy #{px_idx} ({px_sec}s, {round(dest_f.stat().st_size/1048576, 1)} MB)! ===", flush=True)
                             break
                         telemetry["attempts"].append({"n": 100 + px_idx, "label": f"DirectProxy {wave_lbl}", "ok": False, "sec": round(time.time() - t_px, 1), "err": direct_err or "direct_stream_failed"})
-                        continue
+                        if direct_err == "unsized_post_live_dash":
+                            can_use_direct = False
+                        else:
+                            continue
 
                     prof = ("ck+tv/safari-HLS", True, True, True, "youtube:player_client=tv,web_safari,mweb;fetch_pot=always", True, True) if (px_use_ck and has_ck) else ("clean+vr/ios-HD", False, False, False, "youtube:player_client=android_vr,ios;player_skip=webpage,configs", True, False)
                     prof_name, use_ck_now, use_imp, use_pot, client_arg, px_strict_hd, px_hls = prof
