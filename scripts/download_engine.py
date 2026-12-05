@@ -544,21 +544,23 @@ def _fetch_innertube_captions_via_geo_proxy(vid: str, avail_cc: list, pref_geo: 
     chosen = list(dict.fromkeys(c for c in chosen if c and c != "US"))[:4]
     srcs = []
     for cc in chosen:
-        srcs.append(f"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3500&country={cc}&ssl=all&anonymity=all")
+        srcs.append(f"https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&protocol=all&timeout=4000&proxy_format=protocolipport&format=text&country={cc}")
         srcs.append(f"https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/{cc}/data.txt")
-    srcs.append("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3000&ssl=all&anonymity=all")
+    srcs.append("https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&protocol=socks5&timeout=3500&proxy_format=protocolipport&format=text")
+    srcs.append("https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt")
 
     def _load_p(su: str):
         out_u = []
         try:
-            r = requests.get(su, timeout=3.5)
+            r = requests.get(su, timeout=4.0)
             if r.status_code == 200:
+                def_proto = "socks5://" if "socks5" in su else "http://"
                 for ln in r.text.splitlines():
                     ln = ln.strip()
                     if re.match(r"^(?:https?|socks[45])://\d+\.\d+\.\d+\.\d+:\d+$", ln, re.I):
                         out_u.append(ln)
                     elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", ln):
-                        out_u.append("http://" + ln)
+                        out_u.append(def_proto + ln)
         except Exception:
             pass
         return out_u
@@ -748,17 +750,29 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         if is_pl_sub:
             return False, []
         info = None
+        sub_client_arg = (
+            "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always"
+            if (has_ck and not proxy_url)
+            else "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"
+        )
         if info_json_path and info_json_path.exists():
             try:
                 info = json.loads(info_json_path.read_text(encoding="utf-8", errors="replace"))
-                print(f"Subtitle pre-detect loaded from local info.json ({info_json_path.name}) — 0 extra yt-dlp calls!", flush=True)
+                if info.get("title") and not detected_sub_title:
+                    detected_sub_title = str(info.get("title") or "").strip()
+                has_local_subs = any(k != "live_chat" for k in (info.get("subtitles") or {})) or any(k != "live_chat" for k in (info.get("automatic_captions") or {}))
+                if has_local_subs:
+                    print(f"Subtitle pre-detect loaded from local info.json ({info_json_path.name}) — 0 extra yt-dlp calls!", flush=True)
+                else:
+                    print("Local info.json had 0 subtitles (web_safari discards subs without subs PO-Token) — probing via tv/mweb + subs PO-Token...", flush=True)
+                    info = None
             except Exception:
                 info = None
         if info is None:
             probe_cmd = [
                 "python3", "-m", "yt_dlp", "--ignore-config", "--force-ipv4", "--skip-download", "--no-playlist",
-                "--dump-single-json", "--no-warnings", "--js-runtimes", "deno",
-                "--extractor-args", "youtube:player_client=default,web_safari",
+                "--dump-single-json", "--js-runtimes", "deno",
+                "--extractor-args", sub_client_arg,
                 "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
             ] + (["--proxy", proxy_url] if proxy_url else (["--cookies", str(cookie_file)] if has_ck else []))
             sub_geo_hit = False
@@ -784,6 +798,10 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                     info = None
                 else:
                     info = json.loads(pr.stdout)
+                    if not (info.get("subtitles") or info.get("automatic_captions")):
+                        warn_lns = [ln.strip() for ln in (pr.stderr or "").splitlines() if "subtitles" in ln.lower() or "po token" in ln.lower()]
+                        if warn_lns:
+                            print(f"Subtitle probe warning: {warn_lns[-1][:180]}", flush=True)
             except Exception:
                 info = None
 
@@ -923,7 +941,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         dst.write_text(build_srt_string(_scale_cues_for_speed(clean_cues, apply_speed_scale)), encoding="utf-8")
         return dst, len(clean_cues), lang_code, f"כתוביות מקור {lang_code} ({len(clean_cues)} שורות)"
 
-    sub_clients = [[], ["--extractor-args", "youtube:player_client=default,web_safari"]] if has_ck else [[], ["--extractor-args", "youtube:player_client=android_vr,mweb"]]
+    sub_clients = [["--extractor-args", "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always"], []] if has_ck else [["--extractor-args", "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"], []]
     if proxy_url:
         sub_clients = sub_clients[:1]
 
@@ -995,7 +1013,8 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             return res_sub
     if (not probe_ok) and (not sub_ip_ban):
         fb_lang_spec = "he,iw,en-orig" if proxy_url else "he,iw,en-orig,en,es-orig,es,fr-orig"
-        fb_cmd = base_sub_cmd + ["--extractor-args", "youtube:player_client=default,web_safari", "--write-subs", "--write-auto-subs", "--sub-langs", fb_lang_spec, video_url]
+        fb_cl = "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always" if (has_ck and not proxy_url) else "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"
+        fb_cmd = base_sub_cmd + ["--extractor-args", fb_cl, "--write-subs", "--write-auto-subs", "--sub-langs", fb_lang_spec, video_url]
         fb_p = subprocess.run(fb_cmd, capture_output=True, text=True, check=False)
         fb_comb = (fb_p.stderr or "") + "\n" + (fb_p.stdout or "")
         fb_err_lns = [ln.strip() for ln in (fb_p.stderr or "").splitlines() if "ERROR:" in ln]
