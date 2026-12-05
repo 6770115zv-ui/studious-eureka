@@ -1033,10 +1033,19 @@ def fetch_channel_vids(base_url: str, uc_id: str, ch_title: str, sort_mode: str,
                 if not v.get("channel_id"): v["channel_id"] = uc_id
                 collected.append(v)
     if playlist_mode == "streams":
-        add_items(fetch_channel_streams_fast(base_url, uc_id, ch_title, 10, target_count))
+        with ThreadPoolExecutor(max_workers=3) as ex_st:
+            f_st = ex_st.submit(fetch_channel_streams_fast, base_url, uc_id, ch_title, 10, target_count)
+            f_po = ex_st.submit(fetch_channel_posts_videos, base_url, uc_id, ch_title)
+            f_pl = ex_st.submit(fetch_channel_playlists_videos, uc_id, ch_title, True) if uc_id else None
+            st_res = f_st.result() or []
+            po_res = f_po.result() or []
+            pl_res = (f_pl.result() or []) if f_pl is not None else []
+        add_items(st_res)
         if not collected and base_url:
             add_items(fetch_yt_json(f"{base_url}/streams", str(target_count), uc_id, ch_title))
-        add_items(fetch_channel_posts_videos(base_url, uc_id, ch_title))
+        add_items(po_res)
+        add_items(pl_res)
+        print(f"Channel [{ch_title}] streams mode: streams={len(st_res)} posts={len(po_res)} full_playlists={len(pl_res)} total={len(collected)}", flush=True)
         if collected: return collected
     if uc_id and (playlist_mode == "uulp" or (sort_mode in ("views", "likes", "quality_score", "relevance") and playlist_mode != "uu_all")):
         add_items(fetch_playlist_browse("VLUULP" + uc_id[2:], ch_title, uc_id, 30, target_count))
@@ -1047,10 +1056,13 @@ def fetch_channel_vids(base_url: str, uc_id: str, ch_title: str, sort_mode: str,
             f_st = ex_ch.submit(fetch_channel_streams_fast, base_url, uc_id, ch_title, 6, min(200, max(60, target_count // 2)))
             f_po = ex_ch.submit(fetch_channel_posts_videos, base_url, uc_id, ch_title)
             f_pl = ex_ch.submit(fetch_channel_playlists_videos, uc_id, ch_title, True) if uc_id else None
-            for fut in (f_st, f_po, f_uu, f_pl):
-                if fut is not None:
-                    try: add_items(fut.result())
-                    except Exception: pass
+            st_r = f_st.result() or []
+            po_r = f_po.result() or []
+            uu_r = (f_uu.result() or []) if f_uu is not None else []
+            pl_r = (f_pl.result() or []) if f_pl is not None else []
+        for arr in (st_r, po_r, pl_r, uu_r):
+            add_items(arr)
+        print(f"Channel [{ch_title}] auto mode: streams={len(st_r)} posts={len(po_r)} full_playlists={len(pl_r)} videos={len(uu_r)} total={len(collected)}", flush=True)
     elif uc_id and len(collected) < target_count:
         add_items(fetch_playlist_browse("VLUU" + uc_id[2:], ch_title, uc_id, max(35, min(85, (target_count // 25) + 15)), max(target_count, 800)))
     if uc_id and not collected:
@@ -1277,6 +1289,7 @@ def fetch_recent_digest_for_channel(ch_tuple):
             if not out_v and c_base:
                 _add(fetch_yt_json(f"{c_base}/streams", str(per_ch_cap), c_uc, c_name))
             _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
+            _add(fetch_channel_playlists_videos(c_uc, c_name, True))
         else:
             _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=4, target_count=per_ch_cap))
             if playlist_mode != "uu_all":
