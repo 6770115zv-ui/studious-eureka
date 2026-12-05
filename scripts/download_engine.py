@@ -1,4 +1,4 @@
-import os, sys, re, html, json, time, math, base64, shutil, zipfile, threading, subprocess, smtplib, email.message, urllib.parse, requests
+import os, sys, re, html, json, time, math, base64, hashlib, shutil, zipfile, threading, subprocess, smtplib, email.message, urllib.parse, requests
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -316,15 +316,17 @@ def translate_batch_guaranteed(batch_cues, _depth: int = 0):
             mid = len(batch_cues) // 2
             return translate_batch_guaranteed(batch_cues[:mid], _depth + 1) + translate_batch_guaranteed(batch_cues[mid:], _depth + 1)
 
-    try:
-        from deep_translator import GoogleTranslator
-        dt = GoogleTranslator(source="auto", target="iw").translate(joined)
-        if dt and has_hebrew(dt):
-            tr_lines = [ln.strip() for ln in dt.splitlines() if ln.strip()]
-            if len(tr_lines) == len(batch_cues):
-                return [[c[0], c[1], t] for c, t in zip(batch_cues, tr_lines)]
-    except Exception:
-        pass
+    if not gtrans_429_event.is_set():
+        try:
+            from deep_translator import GoogleTranslator
+            dt = GoogleTranslator(source="auto", target="iw").translate(joined)
+            if dt and has_hebrew(dt):
+                tr_lines = [ln.strip() for ln in dt.splitlines() if ln.strip()]
+                if len(tr_lines) == len(batch_cues):
+                    return [[c[0], c[1], t] for c, t in zip(batch_cues, tr_lines)]
+        except Exception as dt_err:
+            if any(k in str(dt_err).lower() for k in ("429", "too many requests", "blocked")):
+                gtrans_429_event.set()
 
     if gtrans_429_event.is_set():
         return [[s_ms, e_ms, orig_txt] for s_ms, e_ms, orig_txt in batch_cues]
@@ -471,28 +473,32 @@ def _fetch_timedtext_via_micro_proxy(track_url: str, hdrs: dict, existing_proxy:
             "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
             "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
         ]
-        seen_p = set()
-        for su in srcs:
+        def _load_src(su: str):
+            out_u = []
             try:
-                r = requests.get(su, timeout=4)
+                r = requests.get(su, timeout=3.5)
                 if r.status_code == 200:
                     for ln in r.text.splitlines():
                         ln = ln.strip()
                         if re.match(r"^https?://\d+\.\d+\.\d+\.\d+:\d+$", ln, re.I):
-                            p_u = ln
+                            out_u.append(ln)
                         elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", ln):
-                            p_u = "http://" + ln
-                        else:
-                            continue
-                        if p_u not in seen_p:
-                            seen_p.add(p_u)
-                            cands.append(p_u)
-                            if len(cands) >= 40:
-                                break
+                            out_u.append("http://" + ln)
             except Exception:
                 pass
-            if len(cands) >= 40:
-                break
+            return out_u
+
+        seen_p = set()
+        with ThreadPoolExecutor(max_workers=len(srcs)) as ex_s:
+            for batch_u in ex_s.map(_load_src, srcs):
+                for p_u in batch_u:
+                    if p_u not in seen_p:
+                        seen_p.add(p_u)
+                        cands.append(p_u)
+                        if len(cands) >= 40:
+                            break
+                if len(cands) >= 40:
+                    break
     if not cands:
         return ""
     stop_ev = threading.Event()
@@ -514,9 +520,17 @@ def _fetch_timedtext_via_micro_proxy(track_url: str, hdrs: dict, existing_proxy:
         list(ex.map(_try_one, cands[:36]))
     return res_box["text"]
 
+def _sapisid_auth_header(ck_dict: dict) -> str:
+    sap = ck_dict.get("SAPISID") or ck_dict.get("__Secure-3PAPISID") or ck_dict.get("__Secure-1PAPISID") or ""
+    if not sap:
+        return ""
+    ts = str(int(time.time()))
+    digest = hashlib.sha1(f"{ts} {sap} https://www.youtube.com".encode("utf-8")).hexdigest()
+    return f"SAPISIDHASH {ts}_{digest}"
+
 def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""):
     if not vid:
-        return []
+        return [], False, ""
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     clients = [
         ({"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"},
@@ -525,25 +539,45 @@ def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""
          "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
         ({"clientName": "WEB", "clientVersion": "2.20261121.00.00", "hl": "en", "gl": "US"}, HTTP_HEADERS["User-Agent"]),
     ]
+    confirmed_ok, vid_title, last_ps = False, "", ""
     for cl_obj, ua_s in clients:
         try:
+            hdrs_it = {"Content-Type": "application/json", "User-Agent": ua_s}
+            use_ck = None
+            if cl_obj["clientName"] == "WEB" and ck_dict:
+                use_ck = ck_dict
+                hdrs_it.update({"Origin": "https://www.youtube.com", "Referer": f"https://www.youtube.com/watch?v={vid}", "X-Origin": "https://www.youtube.com", "X-Goog-AuthUser": "0"})
+                auth_h = _sapisid_auth_header(ck_dict)
+                if auth_h:
+                    hdrs_it["Authorization"] = auth_h
             r = requests.post(
                 "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
                 json={"context": {"client": cl_obj}, "videoId": vid},
-                headers={"Content-Type": "application/json", "User-Agent": ua_s},
-                cookies=(ck_dict if cl_obj["clientName"] == "WEB" and ck_dict else None),
+                headers=hdrs_it,
+                cookies=use_ck,
                 proxies=proxies,
                 timeout=8,
             )
             if r.status_code != 200:
                 continue
-            tracks = (((r.json().get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or [])
+            j_it = r.json()
+            ps_st = str((j_it.get("playabilityStatus") or {}).get("status") or "")
+            if ps_st:
+                last_ps = ps_st
+            if ps_st == "OK":
+                confirmed_ok = True
+            vt = str((j_it.get("videoDetails") or {}).get("title") or "").strip()
+            if vt and not vid_title:
+                vid_title = vt
+            tracks = (((j_it.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or [])
             valid = [t for t in tracks if isinstance(t, dict) and t.get("baseUrl") and t.get("languageCode")]
             if valid:
-                return valid
+                return valid, True, vid_title
         except Exception:
             pass
-    return []
+    if not confirmed_ok:
+        print(f"Innertube caption probe inconclusive on Azure IP (last_status={last_ps or 'ERR'}).", flush=True)
+    return [], confirmed_ok, vid_title
 
 def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single: bool = False, proxy_url: str = "", info_json_path: Path = None, apply_speed_scale: bool = False):
     if subs_dir.exists():
@@ -569,6 +603,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
     direct_tracks = {}
     sub_ip_ban = False
+    detected_sub_title = ""
     def _is_sub_ban_err(err_txt: str) -> bool:
         low_s = str(err_txt or "").lower()
         return any(k in low_s for k in ("http error 403", "http error 429", "page needs to be reloaded", "sign in to confirm", "failed to extract any player response"))
@@ -607,7 +642,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         return "", False
 
     def detect_best_sub_candidates():
-        nonlocal sub_ip_ban
+        nonlocal sub_ip_ban, detected_sub_title
         if is_pl_sub:
             return False, []
         info = None
@@ -636,6 +671,8 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
         manual, auto, vlang = [], [], ""
         if isinstance(info, dict):
+            if info.get("title") and not detected_sub_title:
+                detected_sub_title = str(info.get("title") or "").strip()
             for s_flag, s_dict in (("--write-subs", info.get("subtitles") or {}), ("--write-auto-subs", info.get("automatic_captions") or {})):
                 for lk, fmts in s_dict.items():
                     if not lk or lk == "live_chat" or not isinstance(fmts, list):
@@ -649,8 +686,11 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             auto = [k for k in (info.get("automatic_captions") or {}) if k and k != "live_chat"]
             vlang = str(info.get("language") or "").strip().lower()
 
+        it_confirmed_ok = False
         if not manual and not auto and vid_sub:
-            it_tracks = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url)
+            it_tracks, it_confirmed_ok, it_title = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url)
+            if it_title and not detected_sub_title:
+                detected_sub_title = it_title
             if it_tracks:
                 print(f"Innertube caption rescue found {len(it_tracks)} track(s) missing from info.json!", flush=True)
                 for tr in it_tracks:
@@ -669,8 +709,11 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
         vbase = vlang.split("-")[0] if vlang else ""
         if not manual and not auto:
-            print(f"Subtitle pre-detect confirmed: 0 subtitles available (vlang={vlang}). Skipping fallback loop.", flush=True)
-            return True, []
+            if it_confirmed_ok or (not vid_sub):
+                print(f"Subtitle pre-detect confirmed: 0 subtitles available (vlang={vlang}). Skipping fallback loop.", flush=True)
+                return True, []
+            print(f"Subtitle pre-detect inconclusive (info.json empty & Innertube non-OK) — allowing yt-dlp fallback!", flush=True)
+            return False, []
 
         plan, seen = [], set()
         def add_plan(flag, code, is_he):
@@ -755,7 +798,14 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
     def try_download_single_sub(flag_args, lang_code, expect_he):
         nonlocal sub_ip_ban
-        clean_target_stem = base_stem or (f"sub [{vid_sub}]" if vid_sub else "subtitle")
+        if base_stem:
+            clean_target_stem = base_stem
+        elif detected_sub_title:
+            safe_st = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", detected_sub_title)
+            safe_st = re.sub(r"\s+", " ", safe_st).strip(" .")[:100]
+            clean_target_stem = f"{safe_st} [{vid_sub}]" if (safe_st and vid_sub) else (safe_st or f"sub [{vid_sub}]")
+        else:
+            clean_target_stem = f"sub [{vid_sub}]" if vid_sub else "subtitle"
         if len(flag_args) == 1 and (flag_args[0], lang_code) in direct_tracks and not is_pl_sub:
             t_u = direct_tracks[(flag_args[0], lang_code)]
             raw_d, via_px = _download_timedtext_url(t_u)
@@ -1365,7 +1415,7 @@ else:
         safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", raw_title)
         safe_title = re.sub(r"\s+", " ", safe_title).strip(" .")[:110] or cur_vid
         stem = f"{safe_title} [{cur_vid}]"
-        best_v, best_a, _, hls_u = _pick_direct_streams_from_player(j_res, req_h)
+        best_v, best_a, best_mux, hls_u = _pick_direct_streams_from_player(j_res, req_h)
         work_d = stage_dir / "direct_px"
         if work_d.exists(): shutil.rmtree(work_d, ignore_errors=True)
         work_d.mkdir(parents=True, exist_ok=True)
@@ -1443,6 +1493,19 @@ else:
                                 return out_mp4, "ok_hls"
             except Exception as hls_ex:
                 print(f"  [DirectProxy HLS] error: {type(hls_ex).__name__}", flush=True)
+        if best_mux and best_mux.get("url"):
+            m_path, m_res, m_itag, m_len = _slot("mux", best_mux)
+            m_h = int(best_mux.get("height") or 0)
+            print(f"  [DirectProxy] Downloading muxed {m_h}p stream (itag={m_itag}, {round(m_len/1048576, 1)} MB) via {cl_name}...", flush=True)
+            m_ok, m_err = _download_url_chunked_proxy(best_mux["url"], m_path, proxies, ua_str, m_len, f"Muxed {m_h}p", 240, m_res, (lambda: _refresh_stream_url_on_proxy(cur_vid, px_url, m_itag, cl_name, m_len)) if m_itag else None)
+            if m_ok:
+                out_mp4 = stage_dir / f"{stem}.mp4"
+                if _ffmpeg_ok(["-i", str(m_path), "-c", "copy", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", str(out_mp4)]) and out_mp4.exists() and out_mp4.stat().st_size > 16384:
+                    _write_proxy_info_json(info_cache_dir, stem, cur_vid, j_res)
+                    return out_mp4, "ok_mux"
+                last_err = "mux_remux_failed"
+            else:
+                last_err = f"mux:{m_err}"
         return None, last_err
 
     def run_proxy_ytdlp(cmd_list, stall_sec: int = 28, max_total_sec: int = 360):
@@ -1514,7 +1577,7 @@ else:
                 il_geo_blocked = any_il_geo_blocked = True
 
             s_files, media_files = _stage_media()
-            is_true_sd_only = ("requested format is not available" in low_comb) and not any(k in low_comb for k in ("only images are available", "unable to download api page", "the page needs to be reloaded"))
+            is_true_sd_only = ("requested format is not available" in low_comb) and not any(k in low_comb for k in ("only images are available", "unable to download api page", "the page needs to be reloaded", "http error 403", "403: forbidden"))
             if (not media_files) and strict_hd and is_true_sd_only and (not il_geo_blocked) and att_idx in (1, 2):
                 print(f">>> Video has no 720p+ stream (SD/classic video) — retrying {label} immediately with StrictHD=False on the same server!", flush=True)
                 _reset_stage()
@@ -1747,7 +1810,7 @@ else:
             raise SystemExit(f"::error::GEO_BLOCKED|הסרטון חסום גיאוגרפית ולא נמצא Proxy פעיל | {last_errs[:160]}")
         raise SystemExit(f"::error::ALL_CLIENTS_FAILED|{last_errs[:200] or 'הורדת המדיה נכשלה בכל הקליינטים'}")
     media_out = [p for p in files if p.suffix.lower() in MEDIA_EXTS]
-    primary_file = media_out[0] if media_out else files[0]
+    primary_file = max(media_out, key=lambda p: p.stat().st_size) if media_out else max(files, key=lambda p: p.stat().st_size)
     embedded_srt_saved = embedded_srts_by_stem.get(primary_file.stem)
     detected_h, detected_dur, quality_report = inspect_media_quality(primary_file)
 
@@ -1924,6 +1987,9 @@ if upload_drive_flag or auto_drive_for_mail:
                         except Exception: pass
             telemetry["drive_sec"] = round(time.time() - t_drv, 1)
             if uploaded_fids:
+                if len(uploaded_fids) > 1 and gd_fld and _share_target and "@" in _share_target:
+                    try: requests.post(f"https://www.googleapis.com/drive/v3/files/{gd_fld}/permissions", headers={**gd_h, "Content-Type": "application/json"}, params={"sendNotificationEmail": "false"}, json={"type": "user", "role": "reader", "emailAddress": _share_target}, timeout=20)
+                    except Exception: pass
                 drive_web_link = f"https://drive.google.com/drive/folders/{gd_fld}" if (len(uploaded_fids) > 1 and gd_fld) else first_link
                 mask_secret(drive_web_link)
                 if len(secret_key_env) == 64:
