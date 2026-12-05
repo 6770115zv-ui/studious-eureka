@@ -900,29 +900,163 @@ def fetch_channel_tab_browse(uc_id: str, tab_params: str, ch_title: str, max_pag
         pass
     return collected
 
+def _extract_yt_initial_data(html_txt: str):
+    if not html_txt:
+        return None
+    dec = json.JSONDecoder()
+    for pat in (r"var\s+ytInitialData\s*=\s*", r'window\["ytInitialData"\]\s*=\s*', r"ytInitialData\s*=\s*"):
+        m = re.search(pat, html_txt)
+        if m:
+            try:
+                obj, _ = dec.raw_decode(html_txt, m.end())
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    return None
+
+def fetch_channel_streams_fast(base_url: str, uc_id: str, ch_title: str, max_pages: int = 6, target_count: int = 120):
+    collected, seen_vids, visited = [], set(), set()
+    def _take(arr):
+        for v in arr:
+            vid = v.get("id")
+            if vid and len(vid) == 11 and vid not in seen_vids:
+                seen_vids.add(vid)
+                v["channel"] = ch_title
+                v["channel_id"] = uc_id
+                collected.append(v)
+
+    stream_url = f"https://www.youtube.com/channel/{uc_id}/streams" if uc_id else (f"{base_url}/streams" if base_url else "")
+    pt = []
+    if stream_url:
+        try:
+            r = requests.get(stream_url, headers={"User-Agent": UA_STR, "Accept-Language": "en-US,en;q=0.9"}, cookies=cookie_dict, timeout=15)
+            if r.status_code == 200:
+                init_d = _extract_yt_initial_data(r.text)
+                if init_d:
+                    pv = []
+                    walk_items(init_d, pv, pt)
+                    _take(pv)
+        except Exception:
+            pass
+    if not collected and uc_id:
+        for t_param in ("EgdzdHJlYW1z", "EgdzdHJlYW1z8gYECgJ6AA=="):
+            try:
+                rp = _yt_post("browse", {"browseId": uc_id, "params": t_param}, hl="en", gl="US", timeout=15)
+                if rp.status_code == 200:
+                    pv, pt2 = [], []
+                    walk_items(rp.json(), pv, pt2)
+                    _take(pv)
+                    if collected:
+                        pt = pt2
+                        break
+            except Exception:
+                pass
+    pages = 0
+    while pt and len(collected) < target_count and pages < max_pages:
+        nt = pt.pop(0)
+        if nt in visited:
+            continue
+        visited.add(nt)
+        pages += 1
+        try:
+            rn = _yt_post("browse", {"continuation": nt}, hl="en", gl="US", timeout=15)
+            if rn.status_code != 200:
+                break
+            mv, mt = [], []
+            walk_items(rn.json(), mv, mt)
+            _take(mv)
+            for t in mt:
+                if t not in visited:
+                    pt.append(t)
+        except Exception:
+            break
+    return collected
+
+def fetch_channel_posts_videos(base_url: str, uc_id: str, ch_title: str):
+    collected, seen_vids = [], set()
+    post_urls = []
+    if uc_id:
+        post_urls += [f"https://www.youtube.com/channel/{uc_id}/posts", f"https://www.youtube.com/channel/{uc_id}/community"]
+    elif base_url:
+        post_urls += [f"{base_url}/posts", f"{base_url}/community"]
+
+    def _collect_post_vids(obj):
+        if isinstance(obj, dict):
+            pr = obj.get("backstagePostRenderer") or obj.get("sharedPostRenderer") or obj.get("postRenderer")
+            if isinstance(pr, dict):
+                pv, _ = [], []
+                walk_items(pr, pv, _)
+                for v in pv:
+                    vid = v.get("id")
+                    if vid and len(vid) == 11 and vid not in seen_vids:
+                        seen_vids.add(vid)
+                        v["channel"] = v.get("channel") or ch_title
+                        v["channel_id"] = v.get("channel_id") or uc_id
+                        v["is_post_link"] = True
+                        collected.append(v)
+                pr_txt = json.dumps(pr, ensure_ascii=False)
+                for m_v in re.finditer(r'(?:watch\?v=|youtu\.be/|youtube\.com/live/|youtube\.com/shorts/|"videoId"\s*:\s*")([a-zA-Z0-9_-]{11})', pr_txt):
+                    vid = m_v.group(1)
+                    if vid not in seen_vids:
+                        seen_vids.add(vid)
+                        collected.append({"id": vid, "title": vid, "channel": ch_title, "channel_id": uc_id, "view_count": 0, "duration": 0, "is_post_link": True, "is_il_stub": True})
+                return
+            for v in obj.values():
+                _collect_post_vids(v)
+        elif isinstance(obj, list):
+            for it in obj:
+                _collect_post_vids(it)
+
+    for pu in post_urls:
+        try:
+            r = requests.get(pu, headers={"User-Agent": UA_STR, "Accept-Language": "en-US,en;q=0.9"}, cookies=cookie_dict, timeout=12)
+            if r.status_code != 200:
+                continue
+            init_d = _extract_yt_initial_data(r.text)
+            if init_d:
+                _collect_post_vids(init_d)
+            if collected:
+                break
+        except Exception:
+            pass
+    return collected[:35]
+
 def fetch_channel_vids(base_url: str, uc_id: str, ch_title: str, sort_mode: str, target_count: int = 800):
     collected, seen_vids = [], set()
     def add_items(arr):
         for v in arr:
             vid = v.get("id")
             if vid and len(vid) == 11 and vid not in seen_vids:
-                seen_vids.add(vid); v["channel"] = ch_title; v["channel_id"] = uc_id; collected.append(v)
-    if playlist_mode == "streams" and base_url:
-        add_items(fetch_yt_json(f"{base_url}/streams", str(target_count), uc_id, ch_title))
-        if not collected and uc_id:
-            add_items(fetch_channel_tab_browse(uc_id, "EgdzdHJlYW1z8gYECgJ6AA==", ch_title, 18, target_count))
+                seen_vids.add(vid)
+                if not v.get("channel"): v["channel"] = ch_title
+                if not v.get("channel_id"): v["channel_id"] = uc_id
+                collected.append(v)
+    if playlist_mode == "streams":
+        add_items(fetch_channel_streams_fast(base_url, uc_id, ch_title, 10, target_count))
+        if not collected and base_url:
+            add_items(fetch_yt_json(f"{base_url}/streams", str(target_count), uc_id, ch_title))
+        add_items(fetch_channel_posts_videos(base_url, uc_id, ch_title))
         if collected: return collected
     if uc_id and (playlist_mode == "uulp" or (sort_mode in ("views", "likes", "quality_score", "relevance") and playlist_mode != "uu_all")):
         add_items(fetch_playlist_browse("VLUULP" + uc_id[2:], ch_title, uc_id, 30, target_count))
         if playlist_mode == "uulp" and collected: return collected
-    if uc_id and len(collected) < target_count:
+    if playlist_mode == "auto":
+        with ThreadPoolExecutor(max_workers=4) as ex_ch:
+            f_uu = ex_ch.submit(fetch_playlist_browse, "VLUU" + uc_id[2:], ch_title, uc_id, max(35, min(85, (target_count // 25) + 15)), max(target_count, 800)) if (uc_id and len(collected) < target_count) else None
+            f_st = ex_ch.submit(fetch_channel_streams_fast, base_url, uc_id, ch_title, 6, min(200, max(60, target_count // 2)))
+            f_po = ex_ch.submit(fetch_channel_posts_videos, base_url, uc_id, ch_title)
+            f_pl = ex_ch.submit(fetch_channel_playlists_videos, uc_id, ch_title, True) if uc_id else None
+            for fut in (f_st, f_po, f_uu, f_pl):
+                if fut is not None:
+                    try: add_items(fut.result())
+                    except Exception: pass
+    elif uc_id and len(collected) < target_count:
         add_items(fetch_playlist_browse("VLUU" + uc_id[2:], ch_title, uc_id, max(35, min(85, (target_count // 25) + 15)), max(target_count, 800)))
-    if uc_id and playlist_mode == "auto":
-        add_items(fetch_channel_tab_browse(uc_id, "EgdzdHJlYW1z8gYECgJ6AA==", ch_title, 2, 40))
     if uc_id and not collected:
         add_items(fetch_channel_tab_browse(uc_id, "EgZ2aWRlb3PyBgQKAjoA", ch_title, 18, target_count))
         if len(collected) < 30:
-            add_items(fetch_channel_tab_browse(uc_id, "EgdzdHJlYW1z8gYECgJ6AA==", ch_title, 12, target_count))
+            add_items(fetch_channel_streams_fast(base_url, uc_id, ch_title, 8, target_count))
     if not collected and ch_title:
         add_items(fetch_search(f'"{ch_title}"', "CAMSAhAB" if sort_mode == "views" else "", 120, uc_id, "" if ch_title.startswith("@") else ch_title))
     return collected
@@ -1068,18 +1202,57 @@ NETWORK_CLUSTERS = {
     "@hapodium_sport": ["@hapodium_sport", "@hapodium_podcast"],
 }
 
-def fetch_channel_playlists_videos(uc_id_str: str, ch_title_str: str):
+def fetch_channel_playlists_videos(uc_id_str: str, ch_title_str: str, only_full_match: bool = False):
     if not uc_id_str: return []
-    pl_ids = []
+    pl_entries = []
+    seen_pl = set()
+    def _collect_pl(obj):
+        if isinstance(obj, dict):
+            for k in ("gridPlaylistRenderer", "playlistRenderer", "lockupViewModel"):
+                pr = obj.get(k)
+                if not isinstance(pr, dict):
+                    continue
+                pid = str(pr.get("playlistId") or pr.get("contentId") or "")
+                if not pid.startswith("PL") or pid in seen_pl:
+                    continue
+                t_obj = pr.get("title") or ((pr.get("metadata") or {}).get("lockupMetadataViewModel") or {}).get("title") or {}
+                t_txt = str(t_obj.get("simpleText") or t_obj.get("content") or "".join(x.get("text", "") for x in (t_obj.get("runs") or []))).strip()
+                seen_pl.add(pid)
+                pl_entries.append((pid, t_txt))
+            for v in obj.values():
+                _collect_pl(v)
+        elif isinstance(obj, list):
+            for it in obj:
+                _collect_pl(it)
     try:
-        r = _yt_post("browse", {"browseId": uc_id_str, "params": "EglwbGF5bGlzdHPyBgQKAkIA"}, hl="he", gl="IL", timeout=15)
-        if r.status_code == 200:
-            pl_ids = list(dict.fromkeys(m.group(1) for m in re.finditer(r'"playlistId"\s*:\s*"(PL[a-zA-Z0-9_-]{16,})"', r.text)))
-    except Exception: pass
+        rp = requests.get(f"https://www.youtube.com/channel/{uc_id_str}/playlists", headers={"User-Agent": UA_STR, "Accept-Language": "en-US,en;q=0.9"}, cookies=cookie_dict, timeout=12)
+        if rp.status_code == 200:
+            init_p = _extract_yt_initial_data(rp.text)
+            if init_p:
+                _collect_pl(init_p)
+    except Exception:
+        pass
+    if not pl_entries:
+        try:
+            r = _yt_post("browse", {"browseId": uc_id_str, "params": "EglwbGF5bGlzdHPyBgQKAkIA"}, hl="en", gl="US", timeout=15)
+            if r.status_code == 200:
+                _collect_pl(r.json())
+                if not pl_entries:
+                    for m in re.finditer(r'"playlistId"\s*:\s*"(PL[a-zA-Z0-9_-]{16,})"', r.text):
+                        if m.group(1) not in seen_pl:
+                            seen_pl.add(m.group(1))
+                            pl_entries.append((m.group(1), ""))
+        except Exception:
+            pass
+    if only_full_match:
+        match_rx = re.compile(r"(full\s*match|live\s*match|replay|full\s*game|streams|משחקים\s*מלאים|משחק\s*מלא|שידורים)", re.I)
+        target_pids = [pid for pid, tt in pl_entries if match_rx.search(tt)][:4]
+    else:
+        target_pids = [pid for pid, _ in pl_entries][:25]
     out_pl = []
-    if pl_ids:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for b in ex.map(lambda pid: fetch_playlist_browse("VL" + pid, ch_title_str, uc_id_str, 20, 400), pl_ids[:25]):
+    if target_pids:
+        with ThreadPoolExecutor(max_workers=min(8, len(target_pids))) as ex:
+            for b in ex.map(lambda pid: fetch_playlist_browse("VL" + pid, ch_title_str, uc_id_str, 15 if only_full_match else 20, 250 if only_full_match else 400), target_pids):
                 out_pl.extend(b)
     return out_pl
 
@@ -1100,13 +1273,15 @@ def fetch_recent_digest_for_channel(ch_tuple):
                 out_v.append(v)
     if c_uc:
         if playlist_mode == "streams":
-            _add(fetch_channel_tab_browse(c_uc, "EgdzdHJlYW1z8gYECgJ6AA==", c_name, max_pages=4, target_count=per_ch_cap))
+            _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=4, target_count=per_ch_cap))
             if not out_v and c_base:
                 _add(fetch_yt_json(f"{c_base}/streams", str(per_ch_cap), c_uc, c_name))
+            _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
         else:
             _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=4, target_count=per_ch_cap))
             if playlist_mode != "uu_all":
-                _add(fetch_channel_tab_browse(c_uc, "EgdzdHJlYW1z8gYECgJ6AA==", c_name, max_pages=2, target_count=max(25, per_ch_cap // 2)))
+                _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=2, target_count=max(30, per_ch_cap // 2)))
+                _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
             if not out_v:
                 _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=3, target_count=per_ch_cap))
     if not out_v and c_name:
@@ -1246,7 +1421,7 @@ for idx_pos, e in enumerate(raw):
         "views": parse_views_text(e.get("view_count") or 0), "likes": int(e.get("like_count") or 0),
         "upload_date": str(e.get("upload_date") or "").strip().replace("-", ""),
         "published_rel": str(e.get("published_rel") or ""), "max_height": 0, "orig_pos": idx_pos,
-        "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub")),
+        "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub") or e.get("is_post_link")), "is_post_link": bool(e.get("is_post_link")),
         "matched_date_op": bool(e.get("matched_date_op")), "duration": int(e.get("duration") or 0),
         "is_live": bool(e.get("is_live")), "is_members_only": bool(e.get("is_members_only")),
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
@@ -1372,7 +1547,7 @@ if selected_pool:
     selected_pool = _filter_noise([c for c in selected_pool if not (c.get("is_il_stub") and str(c.get("title") or "").strip() == str(c.get("id") or "").strip())])
 
 if allowed_uc_ids:
-    selected_pool = [c for c in selected_pool if c.get("channel_id") in allowed_uc_ids or str(c.get("channel") or "").strip().lower() in allowed_ch_names]
+    selected_pool = [c for c in selected_pool if c.get("is_post_link") or c.get("channel_id") in allowed_uc_ids or str(c.get("channel") or "").strip().lower() in allowed_ch_names]
 elif channel_input and resolved_ch and not resolved_ch.startswith("@"):
     matched_ch = [c for c in selected_pool if str(c.get("channel") or "").strip().lower() == resolved_ch.strip().lower()]
     if matched_ch: selected_pool = matched_ch
@@ -1837,7 +2012,7 @@ if not suggested_searches and (clean_q or resolved_ch):
     suggested_searches = [f"{bt} {yr}", f"{bt} ניתוח מעמיק", f"{bt} סיכום", f"{bt} ראיון", f"{bt} פודקאסט", f"{bt} מלא", f"{bt} הסבר", f"{bt} דוקומנטרי"]
 
 for item in pool:
-    for k in ("orig_pos", "source_q", "is_il_stub", "matched_date_op", "channel_id"): item.pop(k, None)
+    for k in ("orig_pos", "source_q", "is_il_stub", "is_post_link", "matched_date_op", "channel_id"): item.pop(k, None)
     rd = str(item.get("upload_date") or "").strip()
     item["date_formatted"] = f"{rd[6:8]}/{rd[4:6]}/{rd[0:4]}" if (len(rd) == 8 and rd.isdigit()) else item.get("published_rel", "")
     mh = int(item.get("max_height") or 0)
