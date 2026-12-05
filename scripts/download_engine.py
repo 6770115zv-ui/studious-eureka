@@ -606,7 +606,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
     detected_sub_title = ""
     def _is_sub_ban_err(err_txt: str) -> bool:
         low_s = str(err_txt or "").lower()
-        return any(k in low_s for k in ("http error 403", "http error 429", "page needs to be reloaded", "sign in to confirm", "failed to extract any player response"))
+        return any(k in low_s for k in ("http error 403", "http error 429", "page needs to be reloaded", "sign in to confirm", "failed to extract any player response", "this content isn't available", "this content isn\u2019t available", "only images are available"))
 
     def _download_timedtext_url(t_url: str) -> tuple:
         nonlocal sub_ip_ban
@@ -656,13 +656,16 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             probe_cmd = [
                 "python3", "-m", "yt_dlp", "--ignore-config", "--force-ipv4", "--skip-download", "--no-playlist",
                 "--dump-single-json", "--no-warnings", "--js-runtimes", "deno",
+                "--extractor-args", "youtube:player_client=default,web_safari",
                 "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
             ] + (["--proxy", proxy_url] if proxy_url else (["--cookies", str(cookie_file)] if has_ck else []))
             try:
                 pr = subprocess.run(probe_cmd + [video_url], capture_output=True, text=True, timeout=45, check=False)
                 if pr.returncode != 0 or not pr.stdout.strip():
-                    if _is_sub_ban_err(pr.stderr):
+                    if _is_sub_ban_err((pr.stderr or "") + "\n" + (pr.stdout or "")):
                         sub_ip_ban = True
+                        print("Subtitle probe hit Azure IP/rate block — fast-aborting redundant retries.", flush=True)
+                        return False, []
                     info = None
                 else:
                     info = json.loads(pr.stdout)
@@ -761,14 +764,25 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             dst.write_text(build_srt_string(_scale_cues_for_speed(clean_cues, apply_speed_scale)), encoding="utf-8")
             return dst, len(clean_cues), lang_code, f"כתוביות בעברית ({len(clean_cues)} שורות)"
         def _try_yt_native_he():
-            if not (track_url and "timedtext" in track_url and "tlang=" not in track_url):
-                return None
-            yt_he_txt, _ = _download_timedtext_url(track_url + ("&" if "?" in track_url else "?") + "tlang=iw")
-            if not yt_he_txt:
-                return None
-            yt_he_cues = _clip_cues_window(_parse_any_subtitle_payload(yt_he_txt))
-            if yt_he_cues and has_hebrew(" ".join(c[2] for c in yt_he_cues[:12])) and has_hebrew(" ".join(c[2] for c in yt_he_cues[-12:])):
-                return yt_he_cues
+            cand_urls = []
+            if track_url and "timedtext" in track_url and "tlang=" not in track_url:
+                sep_t = "&" if "?" in track_url else "?"
+                cand_urls.append(track_url + sep_t + "tlang=iw")
+                cand_urls.append(track_url + sep_t + "tlang=he")
+            for tk_k in (("--write-auto-subs", "iw"), ("--write-auto-subs", "he"), ("--write-subs", "iw"), ("--write-subs", "he")):
+                u_tk = direct_tracks.get(tk_k)
+                if u_tk and u_tk not in cand_urls:
+                    cand_urls.append(u_tk)
+            for u_he in cand_urls:
+                yt_he_txt, _ = _download_timedtext_url(u_he)
+                if not yt_he_txt:
+                    continue
+                yt_he_cues = _clip_cues_window(_parse_any_subtitle_payload(yt_he_txt))
+                if not yt_he_cues:
+                    continue
+                he_cnt = sum(1 for c in yt_he_cues if has_hebrew(c[2]))
+                if he_cnt >= max(3, int(len(yt_he_cues) * 0.25)):
+                    return yt_he_cues
             return None
 
         he_cues = None
@@ -778,8 +792,8 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                 print(f"Long subtitle ({len(he_cues)} cues) translated 100% via YouTube native tlang=iw (fast, zero 429)!", flush=True)
         if not he_cues:
             he_cues = translate_cues_to_hebrew(clean_cues)
-            tail_untranslated = bool(he_cues and len(he_cues) > 30 and not has_hebrew(" ".join(c[2] for c in he_cues[-12:])))
-            if (not he_cues) or gtrans_429_event.is_set() or tail_untranslated:
+            low_he_ratio = bool(he_cues and len(he_cues) > 20 and sum(1 for c in he_cues if has_hebrew(c[2])) < int(len(he_cues) * 0.5))
+            if (not he_cues) or gtrans_429_event.is_set() or low_he_ratio:
                 yt_full = _try_yt_native_he()
                 if yt_full:
                     he_cues = yt_full
@@ -863,13 +877,33 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         if res_sub:
             return res_sub
     if (not probe_ok) and (not sub_ip_ban):
-        fb_langs = (("he,iw", True), ("en-orig", False)) if proxy_url else (("he,iw", True), ("en-orig", False), ("en", False), ("es-orig", False), ("es", False), ("fr-orig", False))
-        for fb_lang, is_he in fb_langs:
-            res_sub = try_download_single_sub(["--write-subs", "--write-auto-subs"], fb_lang, is_he)
-            if res_sub:
-                return res_sub
-            if sub_ip_ban:
-                break
+        fb_lang_spec = "he,iw,en-orig" if proxy_url else "he,iw,en-orig,en,es-orig,es,fr-orig"
+        fb_cmd = base_sub_cmd + ["--extractor-args", "youtube:player_client=default,web_safari", "--write-subs", "--write-auto-subs", "--sub-langs", fb_lang_spec, video_url]
+        fb_p = subprocess.run(fb_cmd, capture_output=True, text=True, check=False)
+        if _is_sub_ban_err((fb_p.stderr or "") + "\n" + (fb_p.stdout or "")):
+            sub_ip_ban = True
+            print("Single-pass subtitle fallback hit Azure IP/rate block.", flush=True)
+        else:
+            cand_files = [p for p in list(subs_dir.glob("*.vtt")) + list(subs_dir.glob("*.srt")) if p.stat().st_size > 15 and not p.name.endswith("live_chat.json")]
+            if cand_files:
+                def _fb_prio(p_f: Path):
+                    nm_l = p_f.name.lower()
+                    for idx_p, pat_p in enumerate((".he.", ".iw.", ".he-orig.", ".iw-orig.", ".en-orig.", ".es-orig.", ".fr-orig.", ".en.", ".es.")):
+                        if pat_p in nm_l:
+                            return (idx_p, -p_f.stat().st_size)
+                    return (99, -p_f.stat().st_size)
+                best_cf = min(cand_files, key=_fb_prio)
+                m_lg = re.search(r"\.([a-z]{2,3}(?:-[a-z0-9]+)?)\.(?:vtt|srt)$", best_cf.name, re.I)
+                det_lg = m_lg.group(1) if m_lg else "auto"
+                clean_st = base_stem or re.sub(r"(\.f\d+(?:-\d+)?)?(\.[a-zA-Z0-9_-]+)?$", "", best_cf.stem)
+                res_fb = _process_raw_sub_text(best_cf.read_text(encoding="utf-8", errors="replace"), clean_st, det_lg, det_lg.lower().startswith(("he", "iw")))
+                for p in cand_files:
+                    if not res_fb or p != res_fb[0]:
+                        p.unlink(missing_ok=True)
+                if res_fb:
+                    dst_f, cues_n, src_tag, lbl = res_fb
+                    telemetry["sub_cues"], telemetry["sub_source"] = cues_n, src_tag
+                    return [dst_f], lbl
     return [], ("SUB_IP_BAN" if sub_ip_ban else "לסרטון זה אין כתוביות ביוטיוב")
 
 if is_subs_only:
@@ -1818,23 +1852,28 @@ file_mb = round(primary_file.stat().st_size / 1048576, 2)
 if (not is_audio) and (not is_subs_only) and subtitles == "embed":
     vid_outs = [p for p in media_out if p.suffix.lower() in (".mp4", ".mkv", ".webm")] or [primary_file]
     verified_vids = 0
+    verified_he_vids = 0
     for vp in vid_outs:
         try:
-            if json.loads(_ffprobe(["-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language", "-of", "json", str(vp)]) or "{}").get("streams"):
+            st_list = json.loads(_ffprobe(["-select_streams", "s", "-show_entries", "stream=codec_name:stream_tags=language", "-of", "json", str(vp)]) or "{}").get("streams") or []
+            if st_list:
                 verified_vids += 1
+                if any(str((st.get("tags") or {}).get("language") or "").lower() in ("heb", "he", "iw") for st in st_list):
+                    verified_he_vids += 1
         except Exception:
             pass
     if verified_vids > 0:
         sub_src = str(telemetry.get("sub_source") or "")
-        is_he_verified = (not sub_src) or sub_src.startswith(("he", "iw")) or sub_src.endswith("->he")
-        subs_verified_flag = is_he_verified
+        is_he_verified = (verified_he_vids == verified_vids) if len(vid_outs) > 1 else ((verified_he_vids > 0) or (not sub_src) or sub_src.startswith(("he", "iw")) or sub_src.endswith("->he"))
+        subs_verified_flag = verified_he_vids > 0
         cn = telemetry.get("sub_cues") or 0
-        if is_he_verified:
-            subs_detail_msg = (
-                f"✅ כתוביות בעברית מוטמעות ומאומתות ({verified_vids}/{len(vid_outs)} קבצים)"
-                if len(vid_outs) > 1
-                else f"✅ כתוביות בעברית מוטמעות ומאומתות{f' ({cn} שורות)' if cn else ''}"
-            )
+        if len(vid_outs) > 1:
+            if verified_he_vids == verified_vids:
+                subs_detail_msg = f"✅ כתוביות בעברית מוטמעות ומאומתות ({verified_he_vids}/{len(vid_outs)} קבצים)"
+            else:
+                subs_detail_msg = f"⚠️ כתוביות בעברית ב-{verified_he_vids}/{len(vid_outs)} קבצים (וב-{verified_vids - verified_he_vids} כתוביות מקור עקב 429)"
+        elif is_he_verified:
+            subs_detail_msg = f"✅ כתוביות בעברית מוטמעות ומאומתות{f' ({cn} שורות)' if cn else ''}"
         else:
             subs_detail_msg = f"⚠️ הוטמעו כתוביות מקור ({sub_src}{f', {cn} שורות' if cn else ''}) — התרגום לעברית נחסם זמנית"
     elif not subs_detail_msg:
