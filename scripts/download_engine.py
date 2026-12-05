@@ -1846,9 +1846,9 @@ print(f">>> VERIFIED OUTPUT: {quality_report} ({file_mb} MB) | SUBS: {subs_detai
 MAX_SINGLE_ZIP_BYTES = 550 * 1024 * 1024
 SPLIT_PARALLEL_BYTES = 95 * 1024 * 1024
 tag = "dl-" + req_id
-zip_paths, split_join_meta = [], None
+zip_paths, split_join_meta, split_joins_meta = [], None, []
 split_threshold = MAX_SINGLE_ZIP_BYTES if mode == "collection" else SPLIT_PARALLEL_BYTES
-oversize_target = next((f for f in sorted(files, key=lambda p: p.stat().st_size, reverse=True) if f.stat().st_size > split_threshold), None)
+oversize_targets = [f for f in sorted(files, key=lambda p: p.stat().st_size, reverse=True) if f.stat().st_size > split_threshold]
 
 def _pack_batches(file_list, prefix):
     batch, b_bytes, idx = [], 0, 0
@@ -1870,31 +1870,38 @@ def _pack_batches(file_list, prefix):
 
 if cloud_only_flag:
     zip_paths = [primary_file]
-elif oversize_target is not None:
-    primary_file = oversize_target
+elif oversize_targets:
+    primary_file = oversize_targets[0]
     embedded_srt_saved = embedded_srts_by_stem.get(primary_file.stem) or embedded_srt_saved
-    total_sz = primary_file.stat().st_size
-    num_parts = max(3, math.ceil(total_sz / MAX_SINGLE_ZIP_BYTES), min(8, math.ceil(total_sz / (150 * 1024 * 1024))))
-    part_target = math.ceil(total_sz / num_parts)
-    part_names = []
-    print(f">>> Parallel split ({round(total_sz/1048576, 1)} MB): raw binary splitting into {num_parts} ZIP_STORED parts (~{round(part_target/1048576, 1)} MB each) for 3x parallel download <<<", flush=True)
-    with open(primary_file, "rb") as src_fp:
-        for p_i in range(1, num_parts + 1):
-            tmp_dat = pkg_dir / f"part{p_i:02d}.dat"
-            z_name = f"{tag}-part{p_i:02d}.zip"
-            z_path = pkg_dir / z_name
-            rem = part_target if p_i < num_parts else (total_sz - (p_i - 1) * part_target)
-            with open(tmp_dat, "wb") as dst_fp:
-                while rem > 0:
-                    buf = src_fp.read(min(16 * 1024 * 1024, rem))
-                    if not buf: break
-                    dst_fp.write(buf); rem -= len(buf)
-            with zipfile.ZipFile(z_path, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as zf:
-                zf.write(tmp_dat, tmp_dat.name)
-            tmp_dat.unlink(missing_ok=True)
-            zip_paths.append(z_path); part_names.append(z_name)
-    split_join_meta = {"filename": primary_file.name, "total_size": total_sz, "parts": part_names}
-    extra_small = [f for f in files if f != primary_file]
+    can_unlink_after_split = not (upload_drive_flag or send_email_flag)
+    multi_split = len(oversize_targets) > 1
+    for f_idx, target_f in enumerate(oversize_targets, 1):
+        total_sz = target_f.stat().st_size
+        num_parts = max(3, math.ceil(total_sz / MAX_SINGLE_ZIP_BYTES), min(8, math.ceil(total_sz / (150 * 1024 * 1024))))
+        part_target = math.ceil(total_sz / num_parts)
+        part_names = []
+        print(f">>> Parallel split [{f_idx}/{len(oversize_targets)}] ({round(total_sz/1048576, 1)} MB): splitting into {num_parts} ZIP_STORED parts (~{round(part_target/1048576, 1)} MB each) <<<", flush=True)
+        with open(target_f, "rb") as src_fp:
+            for p_i in range(1, num_parts + 1):
+                tmp_dat = pkg_dir / f"part{f_idx:02d}_{p_i:02d}.dat"
+                z_name = f"{tag}-f{f_idx:02d}-part{p_i:02d}.zip" if multi_split else f"{tag}-part{p_i:02d}.zip"
+                z_path = pkg_dir / z_name
+                rem = part_target if p_i < num_parts else (total_sz - (p_i - 1) * part_target)
+                with open(tmp_dat, "wb") as dst_fp:
+                    while rem > 0:
+                        buf = src_fp.read(min(16 * 1024 * 1024, rem))
+                        if not buf: break
+                        dst_fp.write(buf); rem -= len(buf)
+                with zipfile.ZipFile(z_path, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as zf:
+                    zf.write(tmp_dat, tmp_dat.name)
+                tmp_dat.unlink(missing_ok=True)
+                zip_paths.append(z_path); part_names.append(z_name)
+        split_joins_meta.append({"filename": target_f.name, "total_size": total_sz, "parts": part_names})
+        if can_unlink_after_split:
+            target_f.unlink(missing_ok=True)
+    split_join_meta = split_joins_meta[0] if len(split_joins_meta) == 1 else None
+    oversize_set = set(oversize_targets)
+    extra_small = [f for f in files if f not in oversize_set]
     if extra_small:
         _pack_batches(extra_small, f"{tag}-extras")
 else:
@@ -2207,21 +2214,33 @@ telemetry["total_cloud_sec"] = round(time.time() - t_job_start, 1)
 telemetry["file_mb"] = file_mb
 notes = json.dumps({
     "v": 24.8, "size": zip_size, "video_title": primary_file.stem, "quality_info": f"{quality_report} ({file_mb} MB)",
-    "subs_verified": subs_verified_flag, "subs_detail": subs_detail_msg, "split_join": split_join_meta,
+    "subs_verified": subs_verified_flag, "subs_detail": subs_detail_msg, "split_join": split_join_meta, "split_joins": split_joins_meta,
     "email_status": email_sent_status, "drive_status": drive_status, "drive_url_enc": drive_url_enc,
     "drive_only": is_cloud_only_done, "cloud_only": is_cloud_only_done,
     "cloud_temp_path": "Cloud-Only (0MB Local Traffic -> Drive/Email)" if cloud_only_flag else ("/tmp/stage -> /tmp/out -> /tmp/pkg/" + zip_path.name),
     "blobs": blob_shas, "telemetry": telemetry,
 }, ensure_ascii=False)
 
-rc_rel = subprocess.run(["gh", "release", "create", tag] + rel_files + ["--repo", repo, "--title", tag, "--notes", notes], capture_output=True, text=True, check=False)
-if rc_rel.returncode != 0:
-    print(f"gh release create failed: {(rc_rel.stderr or rc_rel.stdout)[:300]}", flush=True)
+if len(rel_files) <= 8:
+    rc_rel = subprocess.run(["gh", "release", "create", tag] + rel_files + ["--repo", repo, "--title", tag, "--notes", notes], capture_output=True, text=True, check=False)
+else:
+    rc_rel = None
+if rc_rel is None or rc_rel.returncode != 0:
+    if rc_rel is not None:
+        print(f"gh release create failed: {(rc_rel.stderr or rc_rel.stdout)[:300]}", flush=True)
     subprocess.run(["gh", "release", "create", tag, "--repo", repo, "--title", tag, "--notes", notes], capture_output=True, text=True, check=False)
     up_errs = []
     for z in rel_files:
-        ru = subprocess.run(["gh", "release", "upload", tag, str(z), "--repo", repo, "--clobber"], capture_output=True, text=True, check=False)
-        if ru.returncode != 0:
-            up_errs.append((ru.stderr or ru.stdout)[:160])
+        ok_z = False
+        last_u_err = ""
+        for u_try in range(2):
+            ru = subprocess.run(["gh", "release", "upload", tag, str(z), "--repo", repo, "--clobber"], capture_output=True, text=True, check=False)
+            if ru.returncode == 0:
+                ok_z = True
+                break
+            last_u_err = (ru.stderr or ru.stdout)[:160]
+            time.sleep(2.0)
+        if not ok_z:
+            up_errs.append(last_u_err)
     if up_errs:
         raise SystemExit(f"::error::Release upload failed: {' | '.join(up_errs)[:240]}")
