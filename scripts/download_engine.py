@@ -1334,7 +1334,8 @@ else:
                         last_st, last_rsn = "OK_NO_STREAM", rsn
                         continue
                     if test_stream and px:
-                        probe_target, probe_mode = (best_a["url"], "adap") if (is_audio and best_a) else ((best_v["url"], "adap") if (best_v and best_a) else ((hls_u, "hls") if hls_u else (best_mux["url"], "mux")))
+                        adap_sized = bool(best_v and best_a and int(best_v.get("contentLength") or 0) > 0 and int(best_a.get("contentLength") or 0) > 0)
+                        probe_target, probe_mode = (best_a["url"], "adap") if (is_audio and best_a and int(best_a.get("contentLength") or 0) > 0) else ((best_v["url"], "adap") if adap_sized else ((hls_u, "hls") if hls_u else ((best_v["url"], "adap") if (best_v and best_a) else (best_mux["url"], "mux"))))
                         try:
                             ts = time.time()
                             hdr_s = {"User-Agent": ua_str, **({} if probe_mode == "hls" else {"Range": "bytes=0-131071"})}
@@ -1727,7 +1728,7 @@ else:
             return None, f"audio_{a_err}"
 
         last_err = "no_stream"
-        if best_v and best_a:
+        if best_v and best_a and (int(best_v.get("contentLength") or 0) > 0 and int(best_a.get("contentLength") or 0) > 0 or not hls_u):
             v_h = int(best_v.get("height") or 0)
             a_path, a_res, a_itag, a_len = _slot("aud", best_a)
             v_path, v_res, v_itag, v_len = _slot("vid", best_v)
@@ -1938,7 +1939,7 @@ else:
                     break
 
             is_final_retry = bool(re.search(r"-r[5-9]\d*$", req_id))
-            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429", "Connection timed out after", "Address family for hostname not supported", "Failed to resolve", "Server returned 429 Too Many Requests")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available")) or bool(trunc_err))
+            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "HTTP Error 403: Forbidden", "HTTP Error 401: Unauthorized", "fragment 1 not found", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429", "Connection timed out after", "Address family for hostname not supported", "Failed to resolve", "Server returned 429 Too Many Requests")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available")) or bool(trunc_err))
             if is_api_403:
                 api_403_fails += 1
             if (not has_custom_px) and (not il_geo_blocked) and (not is_final_retry) and api_403_fails >= 2:
