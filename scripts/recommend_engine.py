@@ -677,7 +677,9 @@ def walk_items(obj, out_vids, out_toks):
                 _bdgs = [b.get("metadataBadgeRenderer") or {} for b in (vr.get("badges") or []) if isinstance(b, dict)]
                 is_lv = any("LIVE_NOW" in str(b.get("style") or "").upper() or str(b.get("label") or "").strip().lower() in ("live", "en directo", "שידור חי", "בשידור חי") for b in _bdgs) or (dur_sec == 0 and (any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "LIVE" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict)) or any(k in str(vc_txt or "").lower() for k in ("watching", "צופים", "usuarios", "viendo"))))
                 is_mem = any("MEMBERS_ONLY" in str(b.get("style") or "").upper() or any(k in str(b.get("label") or "").lower() for k in ("members only", "members first", "לחברים בלבד", "solo para miembros")) for b in _bdgs)
-                out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv, "is_members_only": is_mem})
+                is_up = bool(vr.get("upcomingEventData")) or any("UPCOMING" in str(b.get("style") or "").upper() for b in _bdgs) or any(str(((ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("style") or "")).upper() == "UPCOMING" for ov in (vr.get("thumbnailOverlays") or []) if isinstance(ov, dict))
+                if not is_up:
+                    out_vids.append({"id": vid, "title": title.strip(), "channel": "".join(r.get("text", "") for r in ch_runs).strip(), "channel_id": ch_id, "view_count": parse_views_text(vc_txt), "published_rel": ((vr.get("publishedTimeText") or {}).get("simpleText") or "").strip(), "duration": dur_sec, "is_live": is_lv, "is_members_only": is_mem})
         lvm = obj.get("lockupViewModel")
         if isinstance(lvm, dict) and lvm.get("contentType") == "LOCKUP_CONTENT_TYPE_VIDEO":
             vid = str(lvm.get("contentId") or "")
@@ -1049,8 +1051,8 @@ if clean_q:
                     query_meta_map[rq.lower()] = {"angle": "direct", "note_he": "תרגום שאילתה"}
 
 expanded_queries = expanded_queries[:14]
-en_query = expanded_queries[1] if len(expanded_queries) > 1 else ""
-sp_code = {"views": "CAMSAhAB", "date_desc": "CAI%3D", "likes": "CAE%3D"}.get(sort_by, "CAMSAhAB")
+en_query = next((q for q in expanded_queries[1:] if re.search(r"[A-Za-z]", q)), expanded_queries[1] if len(expanded_queries) > 1 else "")
+sp_code = {"views": "CAMSAhAB", "date_desc": "CAI=", "likes": "CAE="}.get(sort_by, "CAMSAhAB")
 
 raw, query_hits_map = [], {}
 if seed_video and not is_similar: raw.append(seed_video)
@@ -1108,13 +1110,14 @@ def fetch_recent_digest_for_channel(ch_tuple):
             if not out_v:
                 _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=3, target_count=per_ch_cap))
     if not out_v and c_name:
-        _add(fetch_search(f'"{c_name}"', "CAI%3D", max(40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
+        _add(fetch_search(f'"{c_name}"', "CAI=", max(40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
     s_set = query_hits_map.setdefault(c_name, set())
     for it_v in out_v:
         if it_v.get("id"): s_set.add(it_v["id"])
     return out_v
 
 if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
+    topic_queries_snapshot = list(expanded_queries)
     expanded_ch_handles = []
     for h_in in (raw_ch_list or [channel_input]):
         if h_in.lower() not in [x.lower() for x in expanded_ch_handles]:
@@ -1144,7 +1147,7 @@ if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
     with ThreadPoolExecutor(max_workers=min(12, max(1, len(valid_ch_tuples)))) as ex:
         for ch_vids in ex.map(fetch_recent_digest_for_channel, valid_ch_tuples):
             raw.extend(ch_vids)
-    q_words = [w.lower() for eq in expanded_queries for w in eq.split() if len(w) >= 3 and w.lower() not in STOP_W] if clean_q else []
+    q_words = [w.lower() for eq in topic_queries_snapshot for w in eq.split() if len(w) >= 3 and w.lower() not in STOP_W] if clean_q else []
     if q_words:
         raw = [v for v in raw if any(w in str(v.get("title") or "").lower() for w in q_words)]
 elif channel_input:
@@ -1616,7 +1619,7 @@ HE_POST = [
     ('\\bדגשים\\b|\\bהבהרה\\b|\\bהבהרות\\b|הבולטים של|נקודות השיא', "תקציר"),
     ('עיר האדם|עיר גבר|מאן\\s+סיטי', "מנצ'סטר סיטי"),
     ('מאן\\s+יוטד', "מנצ'סטר יונייטד"),
-    ('התאמה מלאה', "משחק מלא"),
+    ('התאמה מלאה|מסיבה מלאה', "משחק מלא"),
     ('צוות ראשון', "הקבוצה הבוגרת"),
     ('מיומנויות ויעדים', "מהלכים ושערים"),
     ('חוות בארסה', "לה מאסיה"),
@@ -1661,6 +1664,7 @@ def _protect_terms_latin(s: str) -> str:
         (r"\b(?:estadi\s+)?johan\s+cruyff\b", "XCRUYFFX"),
         (r"\b(?:en\s+directo|en\s+vivo)\b", "XLIVESTRX"),
         (r"\b(?:jornada|matchday)\b", "XMATCHDAYX"),
+        (r"\bpremier\s+league\b", "XPREMLGX"),
     ):
         s = re.sub(pat, tok, s, flags=re.I)
     return s
@@ -1680,6 +1684,7 @@ def _restore_terms_he(s: str) -> str:
         ("XCRUYFFX", "יוהאן קרויף"),
         ("XLIVESTRX", "שידור חי"),
         ("XMATCHDAYX", "מחזור"),
+        ("XPREMLGX", "פרמייר ליג"),
     ):
         s = re.sub(tok, rep, s, flags=re.I)
     return polish_he(s)
