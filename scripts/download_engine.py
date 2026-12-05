@@ -683,6 +683,98 @@ def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""
         print(f"Innertube caption probe inconclusive on Azure IP (last_status={last_ps or 'ERR'}).", flush=True)
     return [], confirmed_ok, vid_title, {"geo_blocked": geo_blocked, "available_countries": avail_cc, "proxy_used": ""}
 
+def _fetch_get_transcript_cues(vid: str, ck_dict: dict, proxy_url: str = ""):
+    if not vid:
+        return [], ""
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    web_ctx = {"client": {"clientName": "WEB", "clientVersion": "2.20261121.00.00", "hl": "en", "gl": "US"}}
+    base_hdrs = {
+        "Content-Type": "application/json",
+        "User-Agent": HTTP_HEADERS["User-Agent"],
+        "Origin": "https://www.youtube.com",
+        "Referer": f"https://www.youtube.com/watch?v={vid}",
+    }
+    modes = [(None, None, base_hdrs)]
+    if ck_dict:
+        auth_hdrs = {**base_hdrs, "X-Origin": "https://www.youtube.com", "X-Goog-AuthUser": "0"}
+        ah = _sapisid_auth_header(ck_dict)
+        if ah:
+            auth_hdrs["Authorization"] = ah
+        modes.append((ck_dict, None, auth_hdrs))
+    if proxies:
+        modes.insert(0, (None, proxies, base_hdrs))
+
+    for use_ck, use_px, hdrs in modes:
+        try:
+            rn = requests.post(
+                "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                json={"context": web_ctx, "videoId": vid},
+                headers=hdrs,
+                cookies=use_ck,
+                proxies=use_px,
+                timeout=12,
+            )
+            if rn.status_code != 200:
+                continue
+            ntxt = rn.text
+            m_p = re.search(r'"getTranscriptEndpoint"\s*:\s*\{\s*"params"\s*:\s*"([^"]+)"', ntxt)
+            if not m_p:
+                continue
+            tr_params = m_p.group(1)
+            vid_t = ""
+            mt = re.search(r'"videoPrimaryInfoRenderer"\s*:\s*\{\s*"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"', ntxt)
+            if mt:
+                try:
+                    vid_t = json.loads(f'"{mt.group(1)}"')
+                except Exception:
+                    vid_t = mt.group(1)
+            rt = requests.post(
+                "https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false",
+                json={"context": web_ctx, "params": tr_params, "externalVideoId": vid},
+                headers=hdrs,
+                cookies=use_ck,
+                proxies=use_px,
+                timeout=15,
+            )
+            if rt.status_code != 200:
+                continue
+            j_tr = rt.json()
+            cues_srt = []
+            def _walk_tr(obj):
+                if isinstance(obj, dict):
+                    seg = obj.get("transcriptSegmentRenderer")
+                    if isinstance(seg, dict):
+                        s_ms = int(seg.get("startMs") or 0)
+                        e_ms = int(seg.get("endMs") or (s_ms + 2500))
+                        sn = seg.get("snippet") or {}
+                        txt = "".join(str(x.get("text") or "") for x in (sn.get("runs") or [])).strip() or str(sn.get("simpleText") or "").strip()
+                        txt = re.sub(r"\s+", " ", txt).strip()
+                        if txt and e_ms > s_ms:
+                            cues_srt.append(f"{len(cues_srt) + 1}\n{ms_to_ts(s_ms)} --> {ms_to_ts(e_ms)}\n{txt}")
+                        return
+                    cr = obj.get("transcriptCueRenderer")
+                    if isinstance(cr, dict):
+                        s_ms = int(cr.get("startOffsetMs") or 0)
+                        e_ms = s_ms + max(300, int(cr.get("durationMs") or 2500))
+                        sn = cr.get("cue") or cr.get("snippet") or {}
+                        txt = "".join(str(x.get("text") or "") for x in (sn.get("runs") or [])).strip() or str(sn.get("simpleText") or "").strip()
+                        txt = re.sub(r"\s+", " ", txt).strip()
+                        if txt:
+                            cues_srt.append(f"{len(cues_srt) + 1}\n{ms_to_ts(s_ms)} --> {ms_to_ts(e_ms)}\n{txt}")
+                        return
+                    for v in obj.values():
+                        _walk_tr(v)
+                elif isinstance(obj, list):
+                    for it in obj:
+                        _walk_tr(it)
+            _walk_tr(j_tr)
+            if cues_srt:
+                print(f"Innertube get_transcript rescue extracted {len(cues_srt)} raw segments!", flush=True)
+                return clean_and_reconstruct_sentences("\n\n".join(cues_srt)), vid_t
+        except Exception:
+            pass
+    return [], ""
+
 def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single: bool = False, proxy_url: str = "", info_json_path: Path = None, apply_speed_scale: bool = False):
     if subs_dir.exists():
         shutil.rmtree(subs_dir, ignore_errors=True)
@@ -751,9 +843,9 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             return False, []
         info = None
         sub_client_arg = (
-            "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always"
+            "youtube:player_client=default,web,tv_samsung,mweb;fetch_pot=always"
             if (has_ck and not proxy_url)
-            else "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"
+            else "youtube:player_client=default,web,android_vr,ios;fetch_pot=always"
         )
         if info_json_path and info_json_path.exists():
             try:
@@ -799,9 +891,8 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                 else:
                     info = json.loads(pr.stdout)
                     if not (info.get("subtitles") or info.get("automatic_captions")):
-                        warn_lns = [ln.strip() for ln in (pr.stderr or "").splitlines() if "subtitles" in ln.lower() or "po token" in ln.lower()]
-                        if warn_lns:
-                            print(f"Subtitle probe warning: {warn_lns[-1][:180]}", flush=True)
+                        warn_lns = [ln.strip() for ln in (pr.stderr or "").splitlines() if "WARNING:" in ln or "subtitles" in ln.lower() or "po token" in ln.lower()]
+                        print(f"Subtitle probe returned 0 subs (rc={pr.returncode}, vlang={info.get('language')}, dur={info.get('duration')}, warn={(warn_lns[-1][:140] if warn_lns else 'none')})", flush=True)
             except Exception:
                 info = None
 
@@ -941,7 +1032,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         dst.write_text(build_srt_string(_scale_cues_for_speed(clean_cues, apply_speed_scale)), encoding="utf-8")
         return dst, len(clean_cues), lang_code, f"כתוביות מקור {lang_code} ({len(clean_cues)} שורות)"
 
-    sub_clients = [["--extractor-args", "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always"], []] if has_ck else [["--extractor-args", "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"], []]
+    sub_clients = [["--extractor-args", "youtube:player_client=default,web,tv_samsung,mweb;fetch_pot=always"], []] if has_ck else [["--extractor-args", "youtube:player_client=default,web,android_vr,ios;fetch_pot=always"], []]
     if proxy_url:
         sub_clients = sub_clients[:1]
 
@@ -1013,7 +1104,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
             return res_sub
     if (not probe_ok) and (not sub_ip_ban):
         fb_lang_spec = "he,iw,en-orig" if proxy_url else "he,iw,en-orig,en,es-orig,es,fr-orig"
-        fb_cl = "youtube:player_client=tv,tv_downgraded,mweb,web_safari;fetch_pot=always" if (has_ck and not proxy_url) else "youtube:player_client=android_vr,ios,tv,mweb;fetch_pot=always"
+        fb_cl = "youtube:player_client=default,web,tv_samsung,mweb;fetch_pot=always" if (has_ck and not proxy_url) else "youtube:player_client=default,web,android_vr,ios;fetch_pot=always"
         fb_cmd = base_sub_cmd + ["--extractor-args", fb_cl, "--write-subs", "--write-auto-subs", "--sub-langs", fb_lang_spec, video_url]
         fb_p = subprocess.run(fb_cmd, capture_output=True, text=True, check=False)
         fb_comb = (fb_p.stderr or "") + "\n" + (fb_p.stdout or "")
@@ -1044,6 +1135,25 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                     dst_f, cues_n, src_tag, lbl = res_fb
                     telemetry["sub_cues"], telemetry["sub_source"] = cues_n, src_tag
                     return [dst_f], lbl
+    if vid_sub and not is_pl_sub:
+        tr_cues, tr_title = _fetch_get_transcript_cues(vid_sub, ck_dict, proxy_url)
+        if tr_cues:
+            if tr_title and not detected_sub_title:
+                detected_sub_title = tr_title
+            if base_stem:
+                tr_stem = base_stem
+            elif detected_sub_title:
+                safe_st = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", detected_sub_title)
+                safe_st = re.sub(r"\s+", " ", safe_st).strip(" .")[:100]
+                tr_stem = f"{safe_st} [{vid_sub}]" if safe_st else f"sub [{vid_sub}]"
+            else:
+                tr_stem = f"sub [{vid_sub}]"
+            raw_tr_srt = "\n\n".join(f"{i_c}\n{ms_to_ts(c[0])} --> {ms_to_ts(c[1])}\n{c[2]}" for i_c, c in enumerate(tr_cues, 1))
+            res_tr = _process_raw_sub_text(raw_tr_srt, tr_stem, "transcript", False)
+            if res_tr:
+                dst_f, cues_n, src_tag, lbl = res_tr
+                telemetry["sub_cues"], telemetry["sub_source"] = cues_n, src_tag
+                return [dst_f], lbl
     return [], ("SUB_IP_BAN" if sub_ip_ban else "לסרטון זה אין כתוביות ביוטיוב")
 
 if is_subs_only:
