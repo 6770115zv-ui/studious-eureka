@@ -1470,16 +1470,16 @@ def parse_dt(d_str: str) -> str:
     if m2: return f"{m2.group(3)}{MONTHS.get(m2.group(1).lower(), '01')}{m2.group(2).zfill(2)}"
     sl = s.lower()
     today_d = datetime.date.today()
-    if any(k in sl for k in ("hour", "minute", "second", "just now", "שעה", "שעות", "דקה", "דקות")):
+    if any(k in sl for k in ("hour", "minute", "second", "just now", "שעה", "שעות", "דקה", "דקות")) or re.search(r"\b\d+\s*(?:h|hr|m|min|s)\b", sl):
         return today_d.strftime("%Y%m%d")
     if "yesterday" in sl or "אתמול" in sl or "יום אחד" in sl:
         return (today_d - datetime.timedelta(days=1)).strftime("%Y%m%d")
     if "יומיים" in sl:
         return (today_d - datetime.timedelta(days=2)).strftime("%Y%m%d")
-    m_rel = re.search(r"(\d+)\s*(day|week|month|year|ימים|שבוע|שבועות|חודש|חודשים)", sl)
+    m_rel = re.search(r"(\d+)\s*(day|week|month|year|mo\b|w\b|d\b|y\b|ימים|שבוע|שבועות|חודש|חודשים)", sl)
     if m_rel:
         n_v, u_v = int(m_rel.group(1)), m_rel.group(2)
-        days_back = n_v if u_v.startswith(("day", "ימ")) else (n_v * 7 if u_v.startswith(("week", "שבוע")) else (n_v * 30 if u_v.startswith(("month", "חודש")) else n_v * 365))
+        days_back = n_v if u_v in ("d",) or u_v.startswith(("day", "ימ")) else (n_v * 7 if u_v == "w" or u_v.startswith(("week", "שבוע")) else (n_v * 30 if u_v == "mo" or u_v.startswith(("month", "חודש")) else n_v * 365))
         return (today_d - datetime.timedelta(days=days_back)).strftime("%Y%m%d")
     return ""
 
@@ -1552,6 +1552,17 @@ def enrich(c):
                 fmts = (pd.get("streamingData") or {}).get("adaptiveFormats") or []
                 if fmts: c["max_height"] = max((int(f.get("height") or 0) for f in fmts), default=0)
         except Exception: pass
+    if c.get("is_post_link") and (not c.get("title") or str(c.get("title")).strip() == vid):
+        try:
+            oe = sess.get(f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json", timeout=5)
+            if oe.status_code == 200:
+                oj = oe.json()
+                if oj.get("title"): c["title"] = str(oj["title"]).strip()
+                if oj.get("author_name") and not c.get("channel"): c["channel"] = str(oj["author_name"]).strip()
+        except Exception: pass
+    if not c.get("upload_date") and c.get("published_rel"):
+        p_rel = parse_dt(c.get("published_rel"))
+        if p_rel: c["upload_date"] = p_rel
 
 if selected_pool:
     enrich_cap = min(len(selected_pool), 600 if (channel_input or season_info or min_views > 0 or sort_by in ("date_desc", "date_asc", "likes", "quality_score")) else max(300, max_results + 120))
@@ -1589,6 +1600,9 @@ if content_type == "full" and dur_filter == "all":
 
 _today_ymd = datetime.date.today().strftime("%Y%m%d")
 for _c_lv in selected_pool:
+    if not _c_lv.get("upload_date") and _c_lv.get("published_rel"):
+        _p_r = parse_dt(_c_lv.get("published_rel"))
+        if _p_r: _c_lv["upload_date"] = _p_r
     if _c_lv.get("is_live") and not _c_lv.get("upload_date"):
         _c_lv["upload_date"] = _today_ymd
 
