@@ -1115,7 +1115,9 @@ def gtrans_simple(txt: str, target_lang: str) -> str:
     prep = re.sub(r"לה\s*מאסיה|לה\s*מסיה", "La Masia", prep)
     prep = re.sub(r"האנזי\s*פליק|האנסי\s*פליק", "Hansi Flick", prep)
     prep = re.sub(r"\bדקו\b", "Deco", prep)
-    return _gtrans_req(prep, tl=("iw" if target_lang == "he" else target_lang), sl="auto", clients=("gtx",), timeout=10)
+    has_he_in = any("\u0590" <= ch <= "\u05FF" for ch in prep)
+    sl_code = "iw" if (has_he_in and target_lang != "he") else "auto"
+    return _gtrans_req(prep, tl=("iw" if target_lang == "he" else target_lang), sl=sl_code, clients=("gtx",), timeout=10)
 
 clean_q = re.sub(r"[!?\u05be]+", " ", query).strip()
 CTYPE_HINTS = {"highlights": {"en": "highlights", "es": "resumen", "he": "תקציר"}, "doc": {"en": "documentary analysis", "es": "documental historia", "he": "דוקומנטרי ניתוח"}, "full": {"en": "full match", "es": "partido completo", "he": "משחק מלא"}, "podcast": {"en": "podcast interview", "es": "entrevista podcast", "he": "פודקאסט ראיון"}, "training": {"en": "training inside", "es": "entrenamiento", "he": "אימון"}}
@@ -1129,16 +1131,27 @@ if clean_q:
     query_meta_map[clean_q.lower()] = {"angle": "original", "note_he": "השאילתה המקורית שלך"}
     if ai_router.has_any_provider() and not is_similar:
         date_op_pre = f" {season_info[2]}" if season_info else ""
+        _en_hint = gtrans_simple(clean_q, "en") if any("\u0590" <= ch <= "\u05FF" for ch in clean_q) else ""
+        en_grounding_hits = []
         if not channel_input:
-            orig_grounding_hits = fetch_search(f"{clean_q}{date_op_pre}".strip(), "", 80)
-        gt_lines = [f"- {h.get('title', '')[:90]} ({h.get('channel', '')[:30]})" for h in orig_grounding_hits[:6] if h.get("title")]
+            if _en_hint and _en_hint.strip().lower() != clean_q.lower():
+                with ThreadPoolExecutor(max_workers=2) as ex_gt:
+                    f_he_gt = ex_gt.submit(fetch_search, f"{clean_q}{date_op_pre}".strip(), "", 80)
+                    f_en_gt = ex_gt.submit(fetch_search, f"{_en_hint}{date_op_pre}".strip(), "", 45)
+                    orig_grounding_hits = f_he_gt.result() or []
+                    en_grounding_hits = f_en_gt.result() or []
+            else:
+                orig_grounding_hits = fetch_search(f"{clean_q}{date_op_pre}".strip(), "", 80)
+        gt_lines = (
+            [f"- [EN] {h.get('title', '')[:90]} ({h.get('channel', '')[:30]})" for h in en_grounding_hits[:4] if h.get("title")]
+            + [f"- [HE] {h.get('title', '')[:90]} ({h.get('channel', '')[:30]})" for h in orig_grounding_hits[:4] if h.get("title")]
+        )
         _gt_block = (
-            "REAL YOUTUBE TOP RESULTS FOR THIS EXACT QUERY (GROUND TRUTH — ALWAYS derive the real-world meaning of Hebrew slang, portmanteaus, nicknames or shows from these actual titles/channels; NEVER guess a different meaning!):\n"
+            "SAMPLE YOUTUBE RESULTS (CONTEXT ONLY — helpful for Hebrew slang/nicknames/shows, BUT YouTube fuzzy search often injects popular unrelated trending matches when a niche Hebrew query has few Hebrew titles! NEVER let noisy [HE] hits override, drop, or replace ANY team, opponent, or entity explicitly written by the user!):\n"
             + "\n".join(gt_lines) + "\n"
         ) if gt_lines else ""
         _modesty_line = f"User Focus/Modesty Guardrail (negative filter ONLY — NEVER insert words like 'שומר שבת'/'מגזר'/'צנוע' into search queries; simply avoid women's sports or off-topic content): {filter_prompt}\n" if filter_prompt else ""
         lang_desc = ", ".join(LANG_NAMES.get(l, l) for l in search_langs[:5])
-        _en_hint = gtrans_simple(clean_q, "en") if any("\u0590" <= ch <= "\u05FF" for ch in clean_q) else ""
         _en_hint_line = f"Literal English translation hint: \"{_en_hint}\" (interpret sports/domain terms properly — e.g. 'הצלות' in football = goalkeeper saves / penalty saves, 'בישולים' = assists, 'שערים' = goals, 'נס זלגיריס' = Maccabi Tel Aviv vs Zalgiris 2004 miracle).\n" if _en_hint else ""
         exp_prompt = (
             f"Current date: {datetime.date.today().strftime('%B %Y')}.\n"
@@ -1148,8 +1161,8 @@ if clean_q:
             + _en_hint_line
             + f"Target Languages: {lang_desc} | Content preference: {content_type}.\n"
             "You are an elite YouTube Research & Discovery Strategist. Turn the user's exact intent into razor-sharp, high-signal YouTube search queries across ANY domain (sports, tech, history, lectures, documentaries, etc.).\n"
-            "STRICT ANCHORING RULE: Identify ALL core entities AND action/aspect words in the user's input (e.g. 'הצלות'=saves/goalkeeper, 'שערים'=goals, 'פנדלים'=penalties, 'ראיון'=interview) and keep EVERY query tightly anchored to their intersection! NEVER assume a Hebrew word is a typo, NEVER invent an unrelated role (like 'coach/מאמן' for a goalkeeper), and ensure at least 8 of the 13 queries explicitly target the specific action/aspect requested (in Hebrew, English, and Spanish).\n"
-            "NATIVE TERMINOLOGY & DISAMBIGUATION RULE: Always include official local/native terms in the target languages AND strictly disambiguate similar names (e.g. reserve/youth teams vs rival clubs with similar names, homonyms, or distinct public figures).\n"
+            "STRICT ANCHORING RULE: Identify ALL core entities AND action/aspect words in the user's input (e.g. 'הצלות'=saves/goalkeeper, 'שערים'=goals, 'פנדלים'=penalties, 'ראיון'=interview) and keep EVERY query tightly anchored to their intersection! If the user asks for a matchup ('X נגד Y' / 'X vs Y'), EVERY query MUST preserve BOTH teams/opponents — NEVER drop a smaller opponent or substitute a trending rival! NEVER assume a Hebrew word is a typo, NEVER invent an unrelated role (like 'coach/מאמן' for a goalkeeper), and ensure at least 8 of the 13 queries explicitly target the specific action/aspect requested (in Hebrew, English, and Spanish).\n"
+            "NATIVE TERMINOLOGY & DISAMBIGUATION RULE: Always include official local/native terms in the target languages AND strictly disambiguate similar names (e.g. reserve/youth teams like 'ברצלונה אתלטיק' / 'בארסה אתלטיק' = Barça Atlètic / FC Barcelona B — NEVER confuse it with FC Barcelona vs Atlético Madrid; also disambiguate homonyms or distinct public figures).\n"
             "ANTI-HALLUCINATION RULE (CRITICAL FOR HEBREW QUERIES): NEVER invent, guess, or substitute an unrelated athlete/person name based on phonetic similarity (for example, Hebrew sports phrases/events like 'נס זלגיריס' refer to the historic Maccabi Tel Aviv vs Zalgiris game, NOT a player name!). When the user input is in Hebrew, keep at least 4 queries in natural Hebrew preserving the exact Hebrew phrase, and translate to English/Spanish ONLY entities you are 100% certain of.\n"
             "Task 1 - Strategy Explanation (Hebrew): Write 'strategy_he' (2-3 crisp sentences in Hebrew) explaining how you combined ALL parts of the user's request, which specific entities/angles you chose, and why.\n"
             "Task 2 - Search Queries: Generate 13 realistic YouTube search queries (2 to 6 words each — real creator title phrasing!) across the target languages, split into 4 buckets:\n"
@@ -1637,7 +1650,7 @@ if filter_prompt:
 
         def _score_ai_chunk(pair, attempt_tag=""):
             offset, sub_items = pair
-            compact = [[offset + i, str(it.get("title") or "")[:95], str(it.get("channel") or "")[:36], int(it.get("views") or 0)] for i, it in enumerate(sub_items)]
+            compact = [[i, str(it.get("title") or "")[:95], str(it.get("channel") or "")[:36], int(it.get("views") or 0)] for i, it in enumerate(sub_items)]
             rubric = (
                 "CHANNEL BROWSE MODE: The user is browsing this specific channel directly without a topic keyword.\n"
                 "KEEP ALL legitimate videos/episodes from this channel (even 95%-100% of the batch!) — score them 7-10 by quality/interest.\n"
@@ -1663,7 +1676,7 @@ if filter_prompt:
             return ai_router.call_json(ai_prompt, timeout_sec=24, stage=f"scorer_{offset // chunk_sz + 1}{attempt_tag}")
 
         score_map, reason_map, failed_chunks = {}, {}, []
-        def _ingest_ai_resp(g_data, m_used):
+        def _ingest_ai_resp(g_data, m_used, offset=0, sub_len=0):
             if m_used and m_used not in used_models: used_models.append(m_used)
             rows = g_data if isinstance(g_data, list) else None
             if rows is None and isinstance(g_data, dict):
@@ -1672,6 +1685,7 @@ if filter_prompt:
                         rows = g_data[rk]
                         break
             if rows is None: return False
+            added = 0
             for r in rows:
                 idx_r, sc_r, rs_r = None, 7, ""
                 try:
@@ -1686,22 +1700,34 @@ if filter_prompt:
                 except Exception:
                     idx_r = None
                 if idx_r is not None and sc_r >= 4:
-                    score_map[idx_r] = min(10, max(4, sc_r))
-                    if rs_r: reason_map[idx_r] = rs_r[:90]
+                    if 0 <= idx_r < sub_len:
+                        real_idx = offset + idx_r
+                    elif offset <= idx_r < offset + sub_len:
+                        real_idx = idx_r
+                    else:
+                        continue
+                    score_map[real_idx] = min(10, max(4, sc_r))
+                    if rs_r: reason_map[real_idx] = rs_r[:90]
+                    added += 1
+            if is_channel_browse and sub_len >= 5 and added == 0:
+                return False
             return True
 
         if len(chunks_ai) > 1 and (len(ai_router.gemini_keys) >= 2 or ai_router.groq_key or ai_router.cerebras_key or ai_router.openrouter_key):
             scorer_workers = min(len(chunks_ai), max(1, len(ai_router.gemini_keys) + int(bool(ai_router.groq_key)) + int(bool(ai_router.cerebras_key))), 4)
             with ThreadPoolExecutor(max_workers=scorer_workers) as ex:
                 for pair_c, (gd, mu) in zip(chunks_ai, ex.map(_score_ai_chunk, chunks_ai)):
-                    if not _ingest_ai_resp(gd, mu): failed_chunks.append(pair_c)
+                    if not _ingest_ai_resp(gd, mu, pair_c[0], len(pair_c[1])): failed_chunks.append(pair_c)
         else:
             for ci, pair_c in enumerate(chunks_ai):
                 if ci > 0: time.sleep(0.6)
-                if not _ingest_ai_resp(*_score_ai_chunk(pair_c)): failed_chunks.append(pair_c)
+                gd, mu = _score_ai_chunk(pair_c)
+                if not _ingest_ai_resp(gd, mu, pair_c[0], len(pair_c[1])): failed_chunks.append(pair_c)
         if failed_chunks:
             time.sleep(2.5)
-            for pair_c in failed_chunks: _ingest_ai_resp(*_score_ai_chunk(pair_c, "_retry"))
+            for pair_c in failed_chunks:
+                gd, mu = _score_ai_chunk(pair_c, "_retry")
+                _ingest_ai_resp(gd, mu, pair_c[0], len(pair_c[1]))
 
         if score_map:
             filtered = []
@@ -1834,7 +1860,7 @@ HE_POST = [
     (r"חיי\s+ג['’]והן\s+קרויף", "שידור חי מיוהאן קרויף"),
     ('ב-פליק', "בפליק"),
 ]
-KEEP_CAPS = {"FC", "CF", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
+KEEP_CAPS = {"FC", "CF", "CD", "UD", "SD", "RC", "RCD", "AD", "CA", "CB", "CE", "UE", "RB", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
 
 def polish_he(t: str) -> str:
     s = strip_noise(t)
@@ -1891,12 +1917,15 @@ def _restore_terms_he(s: str) -> str:
         s = re.sub(tok, rep, s, flags=re.I)
     return polish_he(s)
 
-def translate_one_pure_he(orig_s: str) -> str:
+def translate_one_pure_he(orig_s: str, deadline: float = 0.0) -> str:
+    if _gtrans_blocked.is_set() or (deadline and time.time() > deadline):
+        return orig_s
     prep = _protect_terms_latin(_decap_latin(orig_s))
-    if _gtrans_blocked.is_set():
-        return _restore_terms_he(prep)
-    best = _restore_terms_he(_gtrans_req(prep, tl="iw", sl="auto") or prep)
-    if _gtrans_blocked.is_set() or count_foreign_alpha(best) < 3:
+    tr_init = _gtrans_req(prep, tl="iw", sl="auto")
+    if _gtrans_blocked.is_set() or not tr_init:
+        return orig_s
+    best = _restore_terms_he(tr_init)
+    if count_foreign_alpha(best) < 3 or (deadline and time.time() > deadline):
         return best
     guess = []
     if re.search("[\u0600-\u06FF]", prep): guess.append("ar")
@@ -1906,15 +1935,15 @@ def translate_one_pure_he(orig_s: str) -> str:
         if lg not in guess: guess.append(lg)
     best_sc = count_foreign_alpha(best)
     for sl in guess:
-        if _gtrans_blocked.is_set(): break
+        if _gtrans_blocked.is_set() or (deadline and time.time() > deadline): break
         cand = _restore_terms_he(_gtrans_req(prep, tl="iw", sl=sl, clients=("gtx",)) or "")
         if cand and count_foreign_alpha(cand) < best_sc:
             best, best_sc = cand, count_foreign_alpha(cand)
             if best_sc < 3: break
-    if best_sc >= 3 and not _gtrans_blocked.is_set():
+    if best_sc >= 3 and not _gtrans_blocked.is_set() and (not deadline or time.time() < deadline - 4.0):
         rebuilt = best
         for m_sp in re.finditer("[A-Za-z\u00C0-\u024F][A-Za-z\u00C0-\u024F0-9\\s'’&.-]{2,}", best):
-            if _gtrans_blocked.is_set(): break
+            if _gtrans_blocked.is_set() or (deadline and time.time() > deadline): break
             sp = m_sp.group(0).strip()
             if count_foreign_alpha(sp) < 3: continue
             tr_sp = _gtrans_req(_decap_latin(sp), tl="iw", sl=guess[0], clients=("gtx",)) or _gtrans_req(_decap_latin(sp), tl="iw", sl="en", clients=("gtx",))
@@ -1930,7 +1959,8 @@ if translate_titles and pool:
         src = strip_noise(it["title"])
         it["title_he"] = src
         if count_foreign_alpha(src) >= 3: need_tr.append((idx, src))
-    if need_tr:
+    if need_tr and not _gtrans_blocked.is_set():
+        t_tr_deadline = time.time() + 28.0
         fallback_items, pure_items = [], []
         for idx, src in need_tr:
             if any("\u0590" <= ch <= "\u05FF" for ch in src):
@@ -1938,9 +1968,13 @@ if translate_titles and pool:
             else:
                 pure_items.append((idx, src))
         for b_i in range(0, len(pure_items), 15):
+            if _gtrans_blocked.is_set() or time.time() > t_tr_deadline:
+                break
             sl = pure_items[b_i:b_i + 15]
             prepped = [_protect_terms_latin(_decap_latin(s)).replace("\n", " ").strip() for _, s in sl]
-            b_tr = _gtrans_req("\n".join(prepped), tl="iw", sl="auto", clients=("gtx",), timeout=14)
+            b_tr = _gtrans_req("\n".join(prepped), tl="iw", sl="auto", clients=("gtx",), timeout=10)
+            if _gtrans_blocked.is_set():
+                break
             lines = [ln.strip() for ln in b_tr.splitlines() if ln.strip()] if b_tr else []
             if len(lines) == len(sl):
                 for (i_idx, orig_s), tr_ln in zip(sl, lines):
@@ -1951,9 +1985,9 @@ if translate_titles and pool:
                         pool[i_idx]["title_he"] = cand
             else:
                 fallback_items.extend(sl)
-        if fallback_items:
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                for (i_idx, _), he_res in zip(fallback_items, ex.map(lambda p: translate_one_pure_he(p[1]), fallback_items)):
+        if fallback_items and not _gtrans_blocked.is_set() and time.time() < t_tr_deadline:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for (i_idx, _), he_res in zip(fallback_items, ex.map(lambda p: translate_one_pure_he(p[1], t_tr_deadline), fallback_items)):
                     pool[i_idx]["title_he"] = he_res
 
 def fetch_sharp_webp_thumb(item):
