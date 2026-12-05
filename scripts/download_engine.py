@@ -1844,9 +1844,11 @@ elif is_subs_only:
 print(f">>> VERIFIED OUTPUT: {quality_report} ({file_mb} MB) | SUBS: {subs_detail_msg or 'none'} <<<", flush=True)
 
 MAX_SINGLE_ZIP_BYTES = 550 * 1024 * 1024
+SPLIT_PARALLEL_BYTES = 95 * 1024 * 1024
 tag = "dl-" + req_id
 zip_paths, split_join_meta = [], None
-oversize_target = next((f for f in files if f.stat().st_size > MAX_SINGLE_ZIP_BYTES), None)
+split_threshold = MAX_SINGLE_ZIP_BYTES if mode == "collection" else SPLIT_PARALLEL_BYTES
+oversize_target = next((f for f in sorted(files, key=lambda p: p.stat().st_size, reverse=True) if f.stat().st_size > split_threshold), None)
 
 def _pack_batches(file_list, prefix):
     batch, b_bytes, idx = [], 0, 0
@@ -1872,10 +1874,10 @@ elif oversize_target is not None:
     primary_file = oversize_target
     embedded_srt_saved = embedded_srts_by_stem.get(primary_file.stem) or embedded_srt_saved
     total_sz = primary_file.stat().st_size
-    num_parts = max(2, math.ceil(total_sz / MAX_SINGLE_ZIP_BYTES))
+    num_parts = max(3, math.ceil(total_sz / MAX_SINGLE_ZIP_BYTES), min(8, math.ceil(total_sz / (150 * 1024 * 1024))))
     part_target = math.ceil(total_sz / num_parts)
     part_names = []
-    print(f">>> Large file ({round(total_sz/1048576, 1)} MB > 550 MB): raw binary splitting into {num_parts} parts for automatic lossless reassembly <<<", flush=True)
+    print(f">>> Parallel split ({round(total_sz/1048576, 1)} MB): raw binary splitting into {num_parts} ZIP_STORED parts (~{round(part_target/1048576, 1)} MB each) for 3x parallel download <<<", flush=True)
     with open(primary_file, "rb") as src_fp:
         for p_i in range(1, num_parts + 1):
             tmp_dat = pkg_dir / f"part{p_i:02d}.dat"
