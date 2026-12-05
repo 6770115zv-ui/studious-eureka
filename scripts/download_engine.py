@@ -528,9 +528,94 @@ def _sapisid_auth_header(ck_dict: dict) -> str:
     digest = hashlib.sha1(f"{ts} {sap} https://www.youtube.com".encode("utf-8")).hexdigest()
     return f"SAPISIDHASH {ts}_{digest}"
 
-def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""):
+def _fetch_innertube_captions_via_geo_proxy(vid: str, avail_cc: list, pref_geo: str = "IL"):
+    cands = []
+    for ek in ("CUSTOM_PROXY", "IL_PROXY"):
+        ev_v = os.environ.get(ek, "").strip().strip("\"'")
+        if ev_v and ev_v not in cands:
+            mask_secret(ev_v)
+            cands.append(ev_v)
+    pref_pool = [pref_geo, "IL", "GB", "DE", "NL", "FR", "CA", "BR", "ES", "PL"]
+    if avail_cc:
+        cc_set = {str(c).upper() for c in avail_cc if len(str(c)) == 2}
+        chosen = [c for c in pref_pool if c in cc_set] or sorted(cc_set)[:4]
+    else:
+        chosen = [pref_geo, "IL", "GB", "DE", "NL"]
+    chosen = list(dict.fromkeys(c for c in chosen if c and c != "US"))[:4]
+    srcs = []
+    for cc in chosen:
+        srcs.append(f"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3500&country={cc}&ssl=all&anonymity=all")
+        srcs.append(f"https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/{cc}/data.txt")
+    srcs.append("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3000&ssl=all&anonymity=all")
+
+    def _load_p(su: str):
+        out_u = []
+        try:
+            r = requests.get(su, timeout=3.5)
+            if r.status_code == 200:
+                for ln in r.text.splitlines():
+                    ln = ln.strip()
+                    if re.match(r"^(?:https?|socks[45])://\d+\.\d+\.\d+\.\d+:\d+$", ln, re.I):
+                        out_u.append(ln)
+                    elif re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", ln):
+                        out_u.append("http://" + ln)
+        except Exception:
+            pass
+        return out_u
+
+    seen_p = set(cands)
+    with ThreadPoolExecutor(max_workers=min(8, len(srcs))) as ex_s:
+        for batch_u in ex_s.map(_load_p, srcs):
+            for p_u in batch_u:
+                if p_u not in seen_p:
+                    seen_p.add(p_u)
+                    cands.append(p_u)
+                    if len(cands) >= 60:
+                        break
+            if len(cands) >= 60:
+                break
+    if not cands:
+        return [], False, "", ""
+
+    stop_ev = threading.Event()
+    res_box = {"tracks": [], "ok": False, "title": "", "px": ""}
+    vr_client = {"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": pref_geo or "IL"}
+    vr_hdrs = {"Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"}
+
+    def _probe_one(px_u: str):
+        if stop_ev.is_set():
+            return
+        try:
+            r = requests.post(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                json={"context": {"client": vr_client}, "videoId": vid},
+                headers=vr_hdrs,
+                proxies={"http": px_u, "https": px_u},
+                timeout=4.5,
+            )
+            if r.status_code != 200:
+                return
+            j = r.json()
+            ps_st = str((j.get("playabilityStatus") or {}).get("status") or "")
+            tracks = (((j.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or [])
+            valid = [t for t in tracks if isinstance(t, dict) and t.get("baseUrl") and t.get("languageCode")]
+            if valid or ps_st == "OK":
+                if not stop_ev.is_set():
+                    res_box["tracks"] = valid
+                    res_box["ok"] = True
+                    res_box["title"] = str((j.get("videoDetails") or {}).get("title") or "").strip()
+                    res_box["px"] = px_u
+                    stop_ev.set()
+        except Exception:
+            pass
+
+    with ThreadPoolExecutor(max_workers=min(20, len(cands))) as ex:
+        list(ex.map(_probe_one, cands[:54]))
+    return res_box["tracks"], res_box["ok"], res_box["title"], res_box["px"]
+
+def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = "", allow_geo_proxy: bool = False):
     if not vid:
-        return [], False, ""
+        return [], False, "", {}
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     clients = [
         ({"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"},
@@ -539,7 +624,7 @@ def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""
          "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
         ({"clientName": "WEB", "clientVersion": "2.20261121.00.00", "hl": "en", "gl": "US"}, HTTP_HEADERS["User-Agent"]),
     ]
-    confirmed_ok, vid_title, last_ps = False, "", ""
+    confirmed_ok, vid_title, last_ps, geo_blocked, avail_cc = False, "", "", False, []
     for cl_obj, ua_s in clients:
         try:
             hdrs_it = {"Content-Type": "application/json", "User-Agent": ua_s}
@@ -561,9 +646,16 @@ def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""
             if r.status_code != 200:
                 continue
             j_it = r.json()
-            ps_st = str((j_it.get("playabilityStatus") or {}).get("status") or "")
+            ps = j_it.get("playabilityStatus") or {}
+            ps_st = str(ps.get("status") or "")
+            ps_rsn = str(ps.get("reason") or "")
             if ps_st:
                 last_ps = ps_st
+            if ps_st == "UNPLAYABLE" and "country" in ps_rsn.lower():
+                geo_blocked = True
+            cc_list = (((j_it.get("microformat") or {}).get("playerMicroformatRenderer") or {}).get("availableCountries") or [])
+            if cc_list and not avail_cc:
+                avail_cc = [str(c).upper() for c in cc_list if len(str(c)) == 2]
             if ps_st == "OK":
                 confirmed_ok = True
             vt = str((j_it.get("videoDetails") or {}).get("title") or "").strip()
@@ -572,12 +664,22 @@ def _fetch_innertube_caption_tracks(vid: str, ck_dict: dict, proxy_url: str = ""
             tracks = (((j_it.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or [])
             valid = [t for t in tracks if isinstance(t, dict) and t.get("baseUrl") and t.get("languageCode")]
             if valid:
-                return valid, True, vid_title
+                return valid, True, vid_title, {"geo_blocked": False, "available_countries": avail_cc, "proxy_used": proxy_url}
         except Exception:
             pass
-    if not confirmed_ok:
+    if (not confirmed_ok) and (not proxy_url) and (geo_blocked or allow_geo_proxy):
+        print(f"Innertube caption probe {'geo-blocked' if geo_blocked else 'blocked'} on Azure IP (last_status={last_ps or 'ERR'}, avail_cc={len(avail_cc)}) — rescuing via fast Geo Micro-Proxy...", flush=True)
+        px_tracks, px_ok, px_title, win_px = _fetch_innertube_captions_via_geo_proxy(vid, avail_cc, geo)
+        if px_title and not vid_title:
+            vid_title = px_title
+        if px_tracks:
+            print(f"Geo Micro-Proxy caption rescue found {len(px_tracks)} track(s)!", flush=True)
+            return px_tracks, True, vid_title, {"geo_blocked": geo_blocked, "available_countries": avail_cc, "proxy_used": win_px}
+        if px_ok:
+            return [], True, vid_title, {"geo_blocked": geo_blocked, "available_countries": avail_cc, "proxy_used": win_px}
+    elif not confirmed_ok:
         print(f"Innertube caption probe inconclusive on Azure IP (last_status={last_ps or 'ERR'}).", flush=True)
-    return [], confirmed_ok, vid_title
+    return [], confirmed_ok, vid_title, {"geo_blocked": geo_blocked, "available_countries": avail_cc, "proxy_used": ""}
 
 def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single: bool = False, proxy_url: str = "", info_json_path: Path = None, apply_speed_scale: bool = False):
     if subs_dir.exists():
@@ -642,7 +744,7 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         return "", False
 
     def detect_best_sub_candidates():
-        nonlocal sub_ip_ban, detected_sub_title
+        nonlocal sub_ip_ban, detected_sub_title, proxy_url
         if is_pl_sub:
             return False, []
         info = None
@@ -659,10 +761,23 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
                 "--extractor-args", "youtube:player_client=default,web_safari",
                 "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
             ] + (["--proxy", proxy_url] if proxy_url else (["--cookies", str(cookie_file)] if has_ck else []))
+            sub_geo_hit = False
             try:
                 pr = subprocess.run(probe_cmd + [video_url], capture_output=True, text=True, timeout=45, check=False)
+                comb_pr = (pr.stderr or "") + "\n" + (pr.stdout or "")
+                low_pr = comb_pr.lower()
+                if (pr.returncode != 0 or not pr.stdout.strip()) and any(k in low_pr for k in ("available in your country", "blocked it in your country", "available in israel")):
+                    sub_geo_hit = True
+                    if not proxy_url:
+                        print(f"Subtitle probe geo-blocked in US — retrying with --xff {geo}...", flush=True)
+                        pr = subprocess.run(probe_cmd + ["--xff", geo, video_url], capture_output=True, text=True, timeout=40, check=False)
+                        comb_pr = (pr.stderr or "") + "\n" + (pr.stdout or "")
+                        low_pr = comb_pr.lower()
                 if pr.returncode != 0 or not pr.stdout.strip():
-                    if _is_sub_ban_err((pr.stderr or "") + "\n" + (pr.stdout or "")):
+                    err_lns = [ln.strip() for ln in (pr.stderr or "").splitlines() if "ERROR:" in ln]
+                    if err_lns:
+                        print(f"Subtitle probe yt-dlp error: {err_lns[-1][:180]}", flush=True)
+                    if (not sub_geo_hit) and _is_sub_ban_err(comb_pr):
                         sub_ip_ban = True
                         print("Subtitle probe hit Azure IP/rate block — fast-aborting redundant retries.", flush=True)
                         return False, []
@@ -691,7 +806,9 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
 
         it_confirmed_ok = False
         if not manual and not auto and vid_sub:
-            it_tracks, it_confirmed_ok, it_title = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url)
+            it_tracks, it_confirmed_ok, it_title, it_geo = _fetch_innertube_caption_tracks(vid_sub, ck_dict, proxy_url, allow_geo_proxy=is_subs_only)
+            if isinstance(it_geo, dict) and it_geo.get("proxy_used") and not proxy_url:
+                proxy_url = it_geo["proxy_used"]
             if it_title and not detected_sub_title:
                 detected_sub_title = it_title
             if it_tracks:
@@ -880,7 +997,11 @@ def fetch_subtitles_for_url(video_url: str, base_stem: str = None, force_single:
         fb_lang_spec = "he,iw,en-orig" if proxy_url else "he,iw,en-orig,en,es-orig,es,fr-orig"
         fb_cmd = base_sub_cmd + ["--extractor-args", "youtube:player_client=default,web_safari", "--write-subs", "--write-auto-subs", "--sub-langs", fb_lang_spec, video_url]
         fb_p = subprocess.run(fb_cmd, capture_output=True, text=True, check=False)
-        if _is_sub_ban_err((fb_p.stderr or "") + "\n" + (fb_p.stdout or "")):
+        fb_comb = (fb_p.stderr or "") + "\n" + (fb_p.stdout or "")
+        fb_err_lns = [ln.strip() for ln in (fb_p.stderr or "").splitlines() if "ERROR:" in ln]
+        if fb_err_lns:
+            print(f"Subtitle fallback yt-dlp error: {fb_err_lns[-1][:180]}", flush=True)
+        if _is_sub_ban_err(fb_comb):
             sub_ip_ban = True
             print("Single-pass subtitle fallback hit Azure IP/rate block.", flush=True)
         else:
