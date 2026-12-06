@@ -1285,7 +1285,7 @@ raw_ch_list = [x.strip() for x in re.split(r"[,;\s]+", channel_input) if x.strip
 is_multi_channel = len(raw_ch_list) > 1
 
 def fetch_recent_digest_for_channel(ch_tuple):
-    c_base, c_uc, c_name, per_ch_cap = ch_tuple
+    c_base, c_uc, c_name, per_ch_cap, is_large_batch = ch_tuple
     out_v, seen_v = [], set()
     def _add(arr):
         for v in arr:
@@ -1298,20 +1298,22 @@ def fetch_recent_digest_for_channel(ch_tuple):
                 out_v.append(v)
     if c_uc:
         if playlist_mode == "streams":
-            _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=4, target_count=per_ch_cap))
-            if not out_v and c_base:
+            _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=1 if is_large_batch else 4, target_count=per_ch_cap))
+            if not out_v and c_base and not is_large_batch:
                 _add(fetch_yt_json(f"{c_base}/streams", str(per_ch_cap), c_uc, c_name))
-            _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
-            _add(fetch_channel_playlists_videos(c_uc, c_name, True))
-        else:
-            _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=4, target_count=per_ch_cap))
-            if playlist_mode != "uu_all":
-                _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=2, target_count=max(30, per_ch_cap // 2)))
+            if not is_large_batch:
                 _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
+                _add(fetch_channel_playlists_videos(c_uc, c_name, True))
+        else:
+            _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=1 if is_large_batch else 4, target_count=per_ch_cap))
+            if playlist_mode != "uu_all":
+                _add(fetch_channel_streams_fast(c_base, c_uc, c_name, max_pages=1 if is_large_batch else 2, target_count=max(12 if is_large_batch else 30, per_ch_cap // 2)))
+                if not is_large_batch:
+                    _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
             if not out_v:
-                _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=3, target_count=per_ch_cap))
+                _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=1 if is_large_batch else 3, target_count=per_ch_cap))
     if not out_v and c_name:
-        _add(fetch_search(f'"{c_name}"', "CAI=", max(40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
+        _add(fetch_search(f'"{c_name}"', "CAI=", max(20 if is_large_batch else 40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
     s_set = query_hits_map.setdefault(c_name, set())
     for it_v in out_v:
         if it_v.get("id"): s_set.add(it_v["id"])
@@ -1328,12 +1330,14 @@ if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
                 for sib_h in net_list:
                     if sib_h.lower() not in [x.lower() for x in expanded_ch_handles]:
                         expanded_ch_handles.append(sib_h)
-    with ThreadPoolExecutor(max_workers=min(12, max(1, len(expanded_ch_handles)))) as ex:
-        resolved_tuples = list(ex.map(resolve_channel, expanded_ch_handles[:25]))
+    target_handles = expanded_ch_handles[:80]
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(target_handles)))) as ex:
+        resolved_tuples = list(ex.map(resolve_channel, target_handles))
     valid_ch_tuples = []
     resolved_names_list = []
-    per_ch_target = max(35, min(120, (max_results * 3) // max(1, len(resolved_tuples)) + 25))
-    for orig_h, (c_base, c_uc, c_name) in zip(expanded_ch_handles[:25], resolved_tuples):
+    is_large_batch = len(resolved_tuples) > 20
+    per_ch_target = (24 if digest_days > 0 else 30) if is_large_batch else max(35, min(120, (max_results * 3) // max(1, len(resolved_tuples)) + 25))
+    for orig_h, (c_base, c_uc, c_name) in zip(target_handles, resolved_tuples):
         disp_name = c_name or orig_h
         if c_uc: allowed_uc_ids.add(c_uc)
         if disp_name:
@@ -1343,11 +1347,15 @@ if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
             if disp_name.lower() not in [x.lower() for x in expanded_queries]:
                 expanded_queries.append(disp_name)
                 query_meta_map[disp_name.lower()] = {"angle": "direct", "note_he": f"פרקים ושידורים אחרונים בערוץ {disp_name}"}
-        valid_ch_tuples.append((c_base, c_uc, disp_name, per_ch_target))
+        valid_ch_tuples.append((c_base, c_uc, disp_name, per_ch_target, is_large_batch))
     resolved_ch = ", ".join(resolved_names_list[:8]) + (f" (+{len(resolved_names_list) - 8})" if len(resolved_names_list) > 8 else "")
-    with ThreadPoolExecutor(max_workers=min(12, max(1, len(valid_ch_tuples)))) as ex:
-        for ch_vids in ex.map(fetch_recent_digest_for_channel, valid_ch_tuples):
-            raw.extend(ch_vids)
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(valid_ch_tuples)))) as ex:
+        ch_buckets = list(ex.map(fetch_recent_digest_for_channel, valid_ch_tuples))
+    max_blen = max((len(b) for b in ch_buckets), default=0)
+    for bi in range(max_blen):
+        for b in ch_buckets:
+            if bi < len(b):
+                raw.append(b[bi])
     q_words = [w.lower() for eq in topic_queries_snapshot for w in eq.split() if len(w) >= 3 and w.lower() not in STOP_W] if clean_q else []
     if q_words:
         raw = [v for v in raw if any(w in str(v.get("title") or "").lower() for w in q_words)]
@@ -1578,7 +1586,8 @@ def enrich(c):
         if p_rel: c["upload_date"] = p_rel
 
 if selected_pool:
-    enrich_cap = min(len(selected_pool), 600 if (channel_input or season_info or min_views > 0 or sort_by in ("date_desc", "date_asc", "likes", "quality_score")) else max(300, max_results + 120))
+    multi_enrich_target = min(1000, max(600, len(raw_ch_list) * 14)) if is_multi_channel else 600
+    enrich_cap = min(len(selected_pool), multi_enrich_target if (channel_input or season_info or min_views > 0 or sort_by in ("date_desc", "date_asc", "likes", "quality_score")) else max(300, max_results + 120))
     to_enrich = list(selected_pool[:enrich_cap]) + [c for c in selected_pool[enrich_cap:] if c.get("is_il_stub")][:100]
     with ThreadPoolExecutor(max_workers=32) as ex: list(ex.map(enrich, to_enrich))
     selected_pool = _filter_noise([c for c in selected_pool if not (c.get("is_il_stub") and str(c.get("title") or "").strip() == str(c.get("id") or "").strip())])
@@ -1639,7 +1648,7 @@ if filter_prompt:
     if not ai_router.has_any_provider():
         ai_status = "⚠️ סינון AI כבוי (חסר מפתח AI ב-Secrets)"
     elif selected_pool:
-        ai_slice = selected_pool[:min(len(selected_pool), max(max_results * 2, 165))]
+        ai_slice = selected_pool[:min(len(selected_pool), min(630, max(max_results * 2, 165)))]
         ai_sent_total = len(ai_slice)
         for it_s in ai_slice:
             sq_s = it_s.get("source_q") or ""
@@ -1860,7 +1869,7 @@ HE_POST = [
     (r"חיי\s+ג['’]והן\s+קרויף", "שידור חי מיוהאן קרויף"),
     ('ב-פליק', "בפליק"),
 ]
-KEEP_CAPS = {"FC", "CF", "CD", "UD", "SD", "RC", "RCD", "AD", "CA", "CB", "CE", "UE", "RB", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
+KEEP_CAPS = {"FC", "CF", "CD", "UD", "SD", "RC", "RCD", "AD", "CA", "CB", "CE", "EC", "UE", "RB", "SC", "AC", "BC", "UEFA", "UCL", "FIFA", "NBA", "NFL", "UFC", "NHL", "MLS", "ATP", "WTA", "MVP", "VAR", "ACL", "GOAT", "AI", "DNA", "API", "URL", "PDF", "US", "USA", "UK", "EU", "IL", "HD", "FHD", "UHD", "QHD", "4K", "8K", "FPS", "U21", "U20", "U19", "U18", "U17", "U16", "U15", "U14", "U12", "PSG", "TV", "VIP", "HQ", "POV", "OST", "DIY", "F1", "CR7", "ESPN", "DAZN", "CBS", "TNT", "BBC", "CNN", "ONE"}
 
 def polish_he(t: str) -> str:
     s = strip_noise(t)
@@ -1979,16 +1988,17 @@ if translate_titles and pool:
             if len(lines) == len(sl):
                 for (i_idx, orig_s), tr_ln in zip(sl, lines):
                     cand = _restore_terms_he(tr_ln)
+                    if count_foreign_alpha(cand) < count_foreign_alpha(orig_s):
+                        pool[i_idx]["title_he"] = cand
                     if count_foreign_alpha(cand) >= 3:
                         fallback_items.append((i_idx, orig_s))
-                    else:
-                        pool[i_idx]["title_he"] = cand
             else:
                 fallback_items.extend(sl)
         if fallback_items and not _gtrans_blocked.is_set() and time.time() < t_tr_deadline:
             with ThreadPoolExecutor(max_workers=4) as ex:
                 for (i_idx, _), he_res in zip(fallback_items, ex.map(lambda p: translate_one_pure_he(p[1], t_tr_deadline), fallback_items)):
-                    pool[i_idx]["title_he"] = he_res
+                    if count_foreign_alpha(he_res) < count_foreign_alpha(pool[i_idx]["title_he"]):
+                        pool[i_idx]["title_he"] = he_res
 
 def fetch_sharp_webp_thumb(item):
     vid = item.get("id", "")
