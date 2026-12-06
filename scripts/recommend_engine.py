@@ -658,6 +658,37 @@ def find_tokens(sub_obj):
         for it in sub_obj: toks.extend(find_tokens(it))
     return toks
 
+def _parse_dur_text(txt: str) -> int:
+    s = str(txt or "").strip()
+    if not s or ":" not in s:
+        return 0
+    parts = [int(x) for x in s.split(":") if x.isdigit()]
+    if not (2 <= len(parts) <= 3):
+        return 0
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
+
+def _find_lvm_dur(obj) -> int:
+    if isinstance(obj, dict):
+        for k in ("text", "simpleText", "content"):
+            v = obj.get(k)
+            if isinstance(v, str) and ":" in v and len(v) <= 10:
+                d = _parse_dur_text(v)
+                if d > 0:
+                    return d
+        for v in obj.values():
+            d = _find_lvm_dur(v)
+            if d > 0:
+                return d
+    elif isinstance(obj, list):
+        for it in obj:
+            d = _find_lvm_dur(it)
+            if d > 0:
+                return d
+    return 0
+
 def walk_items(obj, out_vids, out_toks):
     if isinstance(obj, dict):
         if "feedFilterChipBarRenderer" in obj:
@@ -668,10 +699,16 @@ def walk_items(obj, out_vids, out_toks):
             if vid and len(vid) == 11:
                 title = "".join(r.get("text", "") for r in ((vr.get("title") or {}).get("runs") or [])) or (vr.get("title") or {}).get("simpleText", "")
                 vc_txt = ((vr.get("viewCountText") or {}).get("simpleText") or "".join(r.get("text", "") for r in ((vr.get("viewCountText") or {}).get("runs") or [])) or (vr.get("videoInfo") or {}).get("simpleText") or "".join(r.get("text", "") for r in ((vr.get("videoInfo") or {}).get("runs") or [])))
-                dur_txt = (vr.get("lengthText") or {}).get("simpleText") or ""
-                dur_sec = int(vr.get("lengthSeconds") or 0)
-                if not dur_sec and ":" in dur_txt:
-                    for p in (int(x) for x in dur_txt.split(":") if x.isdigit()): dur_sec = dur_sec * 60 + p
+                lt_obj = vr.get("lengthText") or {}
+                dur_txt = str(lt_obj.get("simpleText") or "".join(r.get("text", "") for r in (lt_obj.get("runs") or []))).strip()
+                if not dur_txt:
+                    for ov in (vr.get("thumbnailOverlays") or []):
+                        if isinstance(ov, dict):
+                            ov_t = (ov.get("thumbnailOverlayTimeStatusRenderer") or {}).get("text") or {}
+                            dur_txt = str(ov_t.get("simpleText") or "".join(r.get("text", "") for r in (ov_t.get("runs") or []))).strip()
+                            if dur_txt and ":" in dur_txt:
+                                break
+                dur_sec = int(vr.get("lengthSeconds") or 0) or _parse_dur_text(dur_txt)
                 ch_runs = ((vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText") or {}).get("runs") or [])
                 ch_id = next(((((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "") for ri in ch_runs if (((ri.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId") or "").startswith("UC")), "")
                 _bdgs = [b.get("metadataBadgeRenderer") or {} for b in (vr.get("badges") or []) if isinstance(b, dict)]
@@ -689,8 +726,9 @@ def walk_items(obj, out_vids, out_toks):
                 rows = ((md.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows") or []
                 parts_txt = [str((p.get("text") or {}).get("content") or "").strip() for row in rows if isinstance(row, dict) for p in (row.get("metadataParts") or []) if isinstance(p, dict)]
                 vc_val = next((parse_views_text(p) for p in parts_txt if re.search(r"(view|צפיות|vues|vistas|\b[KMB]\b)", p, re.I)), 0)
+                lvm_dur = _find_lvm_dur(lvm.get("contentImage"))
                 if title:
-                    out_vids.append({"id": vid, "title": title, "channel": parts_txt[0] if parts_txt else "", "channel_id": "", "view_count": vc_val, "published_rel": parts_txt[-1] if len(parts_txt) > 1 else "", "duration": 0})
+                    out_vids.append({"id": vid, "title": title, "channel": parts_txt[0] if parts_txt else "", "channel_id": "", "view_count": vc_val, "published_rel": parts_txt[-1] if len(parts_txt) > 1 else "", "duration": lvm_dur})
         if "continuationItemRenderer" in obj:
             for t in find_tokens(obj["continuationItemRenderer"]):
                 if t not in out_toks: out_toks.append(t)
@@ -1286,8 +1324,10 @@ def fetch_channel_playlists_videos(uc_id_str: str, ch_title_str: str, only_full_
 raw_ch_list = [x.strip() for x in re.split(r"[,;\s]+", channel_input) if x.strip()] if channel_input else []
 is_multi_channel = len(raw_ch_list) > 1
 
+want_multi_popular = (playlist_mode == "uulp") or (playlist_mode == "auto" and sort_by in ("views", "likes", "quality_score") and digest_days == 0)
+
 def fetch_recent_digest_for_channel(ch_tuple):
-    c_base, c_uc, c_name, per_ch_cap, is_large_batch = ch_tuple
+    c_base, c_uc, c_name, per_ch_cap, is_large_batch, use_uulp = ch_tuple
     out_v, seen_v = [], set()
     def _add(arr):
         for v in arr:
@@ -1307,6 +1347,10 @@ def fetch_recent_digest_for_channel(ch_tuple):
             if not is_large_batch:
                 _add(fetch_channel_posts_videos(c_base, c_uc, c_name))
                 _add(fetch_channel_playlists_videos(c_uc, c_name, True))
+        elif use_uulp:
+            _add(fetch_playlist_browse("VLUULP" + c_uc[2:], c_name, c_uc, max_pages=1 if is_large_batch else 5, target_count=per_ch_cap))
+            if not out_v:
+                _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=1 if is_large_batch else 4, target_count=per_ch_cap))
         else:
             _add(fetch_playlist_browse("VLUU" + c_uc[2:], c_name, c_uc, max_pages=1 if is_large_batch else 4, target_count=per_ch_cap))
             if playlist_mode != "uu_all":
@@ -1316,7 +1360,7 @@ def fetch_recent_digest_for_channel(ch_tuple):
             if not out_v:
                 _add(fetch_channel_tab_browse(c_uc, "EgZ2aWRlb3PyBgQKAjoA", c_name, max_pages=1 if is_large_batch else 3, target_count=per_ch_cap))
     if not out_v and c_name:
-        _add(fetch_search(f'"{c_name}"', "CAI=", max(20 if is_large_batch else 40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
+        _add(fetch_search(f'"{c_name}"', "CAMSAhAB" if use_uulp else "CAI=", max(20 if is_large_batch else 40, per_ch_cap), c_uc, "" if c_name.startswith("@") else c_name))
     s_set = query_hits_map.setdefault(c_name, set())
     for it_v in out_v:
         if it_v.get("id"): s_set.add(it_v["id"])
@@ -1340,6 +1384,7 @@ if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
     resolved_names_list = []
     is_large_batch = len(resolved_tuples) > 20
     per_ch_target = (24 if digest_days > 0 else 30) if is_large_batch else max(35, min(120, (max_results * 3) // max(1, len(resolved_tuples)) + 25))
+    ch_note_prefix = "הכי נצפים בכל הזמנים בערוץ" if want_multi_popular else ("שידורים חיים בערוץ" if playlist_mode == "streams" else "פרקים ושידורים אחרונים בערוץ")
     for orig_h, (c_base, c_uc, c_name) in zip(target_handles, resolved_tuples):
         disp_name = c_name or orig_h
         if c_uc: allowed_uc_ids.add(c_uc)
@@ -1349,8 +1394,8 @@ if is_multi_channel or (channel_input and digest_days > 0 and not clean_q):
                 resolved_names_list.append(disp_name)
             if disp_name.lower() not in [x.lower() for x in expanded_queries]:
                 expanded_queries.append(disp_name)
-                query_meta_map[disp_name.lower()] = {"angle": "direct", "note_he": f"פרקים ושידורים אחרונים בערוץ {disp_name}"}
-        valid_ch_tuples.append((c_base, c_uc, disp_name, per_ch_target, is_large_batch))
+                query_meta_map[disp_name.lower()] = {"angle": "direct", "note_he": f"{ch_note_prefix} {disp_name}"}
+        valid_ch_tuples.append((c_base, c_uc, disp_name, per_ch_target, is_large_batch, want_multi_popular))
     resolved_ch = ", ".join(resolved_names_list[:8]) + (f" (+{len(resolved_names_list) - 8})" if len(resolved_names_list) > 8 else "")
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(valid_ch_tuples)))) as ex:
         ch_buckets = list(ex.map(fetch_recent_digest_for_channel, valid_ch_tuples))
@@ -1870,9 +1915,9 @@ HE_POST = [
     ("\\bAvdija\\b|אבדיג['’]ה", "אבדיה"),
     ('קאן\\s*11', "כאן 11"),
     ('פ[֑-ׇ]*נ[֑-ׇ]*י[֑-ׇ]*נ[֑-ׇ]*ה', "פנינה"),
-    ('\\bדגשים\\b|\\bמדגיש\\b|\\bהיילייטס\\b|\\bהבהרה\\b|\\bהבהרות\\b|הבולטים של|נקודות השיא', "תקציר"),
+    ('\\bדגשים\\b|\\bמדגיש\\b|\\bהיילייטס\\b|\\bרזומה\\b|\\bהבהרה\\b|\\bהבהרות\\b|הבולטים של|נקודות השיא', "תקציר"),
     ('עיר האדם|עיר גבר|מאן\\s+סיטי', "מנצ'סטר סיטי"),
-    ('מאן\\s+יוטד', "מנצ'סטר יונייטד"),
+    ('מאן\\s+יו(?:טד|ד)', "מנצ'סטר יונייטד"),
     ('התאמה מלאה|מסיבה מלאה', "משחק מלא"),
     ('צוות ראשון', "הקבוצה הבוגרת"),
     ('מיומנויות ויעדים', "מהלכים ושערים"),
@@ -2017,6 +2062,8 @@ if translate_titles and pool:
                     if count_foreign_alpha(he_res) < count_foreign_alpha(pool[i_idx]["title_he"]):
                         pool[i_idx]["title_he"] = he_res
 
+_thumb_compact = len(pool) > 200
+
 def fetch_sharp_webp_thumb(item):
     vid = item.get("id", "")
     if not vid: return
@@ -2029,39 +2076,36 @@ def fetch_sharp_webp_thumb(item):
                 w, h = im.size
                 if (w, h) == (480, 360): im = im.crop((0, 45, 480, 315))
                 elif (w, h) == (640, 480): im = im.crop((0, 60, 640, 420))
-                im = im.resize((320, 180), Image.Resampling.LANCZOS)
+                im = im.resize((256, 144) if _thumb_compact else (320, 180), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                im.save(buf, format="WEBP", quality=82, method=4)
+                im.save(buf, format="WEBP", quality=74 if _thumb_compact else 82, method=4)
                 item["thumbnail"] = f"data:image/webp;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
                 return
         except Exception:
             pass
 
 def enrich_final_details(c):
-    if c.get("short_desc") is not None and c.get("sub_langs") is not None and c.get("max_height"):
+    if c.get("short_desc") is not None and c.get("sub_langs") is not None and c.get("max_height") and c.get("duration"):
         return
     sess = get_sess()
-    vr_payload = {
-        "context": {"client": {"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"}},
-        "videoId": c["id"],
-    }
-    vr_hdrs = {"Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"}
+    clients_try = [
+        ({"clientName": "ANDROID_VR", "clientVersion": "1.61.48", "deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"},
+         {"Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3)"}, None),
+        ({"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"},
+         {"Content-Type": "application/json", "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"}, None),
+        (_yt_ctx("en", "IL")["client"], YT_HDRS, cookie_dict if has_ck else None),
+    ]
     pd = None
-    try:
-        rv = sess.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers=vr_hdrs, json=vr_payload, timeout=7)
-        if rv.status_code == 200:
-            pj = rv.json()
-            if str((pj.get("playabilityStatus") or {}).get("status") or "") == "OK" or (pj.get("captions") or pj.get("videoDetails")):
-                pd = pj
-    except Exception:
-        pass
-    if pd is None:
+    for cl_obj, hdrs_c, ck_c in clients_try:
         try:
-            r = _yt_post("player", {"videoId": c["id"]}, sess=sess, timeout=7)
-            if r.status_code == 200:
-                pd = r.json()
+            rv = sess.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers=hdrs_c, cookies=ck_c, json={"context": {"client": cl_obj}, "videoId": c["id"]}, timeout=7)
+            if rv.status_code == 200:
+                pj = rv.json()
+                if str((pj.get("playabilityStatus") or {}).get("status") or "") == "OK" or (pj.get("captions") or pj.get("videoDetails")):
+                    pd = pj
+                    break
         except Exception:
-            return
+            pass
     if not isinstance(pd, dict):
         return
     try:
@@ -2090,10 +2134,10 @@ def enrich_final_details(c):
         pass
 
 if pool:
-    with ThreadPoolExecutor(max_workers=24) as ex:
-        list(ex.map(enrich_final_details, pool[:120]))
+    with ThreadPoolExecutor(max_workers=28) as ex:
+        list(ex.map(enrich_final_details, pool[:240]))
         if not no_thumbs:
-            list(ex.map(fetch_sharp_webp_thumb, pool[:180]))
+            list(ex.map(fetch_sharp_webp_thumb, pool[:600]))
 
 if not suggested_searches and (clean_q or resolved_ch):
     bt, yr = clean_q or resolved_ch, datetime.date.today().year
@@ -2373,7 +2417,7 @@ ai_trace = {
     "queries": query_stats,
     "refinement_tips_he": ai_refinement_tips,
     "pipeline": {"raw_total": len(raw), "unique_cands": len(cands), "sent_to_ai": ai_sent_total, "ai_kept": len(selected_pool), "final_shown": len(pool), "elapsed_sec": round(time.time() - t_rec_start, 1)},
-    "prompts_summary": {"user_filter_rule": filter_prompt, "langs": search_langs, "content_type": content_type, "dur_filter": dur_filter, "season_filter": season_filter, "digest_days": digest_days, "hq_only": high_quality_only, "ranking_formula": "ai_score * 1.8 + log10(views + 1)" if sort_by == "relevance" else sort_by},
+    "prompts_summary": {"user_filter_rule": filter_prompt, "langs": search_langs, "content_type": content_type, "dur_filter": dur_filter, "season_filter": season_filter, "playlist_mode": playlist_mode, "digest_days": digest_days, "hq_only": high_quality_only, "ranking_formula": "ai_score * 1.8 + log10(views + 1)" if sort_by == "relevance" else sort_by},
 }
 
 payload_bytes = json.dumps({
