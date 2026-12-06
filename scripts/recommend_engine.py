@@ -1721,27 +1721,42 @@ if filter_prompt:
                 if (is_channel_browse and is_multi_channel)
                 else (resolved_ch or "Any")
             )
+            wants_no_women = any(k in filter_prompt.lower() for k in ("נשים", "נש ים", "אישה", "אשה", "צנוע", "תורה", "מצוות", "מגזר", "women", "female"))
+            strict_rule_block = (
+                "HIGHEST-PRIORITY EXCLUSION RULE (MANDATORY — OVERRIDES EVERYTHING ELSE):\n"
+                f"User Rule: {filter_prompt}\n"
+                "CRITICAL OUTPUT CONTRACT: The JSON array \"k\" MUST contain ONLY items that PASS the rule! "
+                "If an item violates the rule in ANY way, COMPLETELY OMIT its id from \"k\" (NEVER include a violating item in \"k\", and NEVER output a reason like 'לא מתאים למגזר' inside \"k\"!).\n"
+                + (
+                    "STRICT MODESTY / NO-WOMEN ENFORCEMENT (OMIT ALL OF THESE FROM \"k\"):\n"
+                    "  1. Female athletes / women's sports / women's matches (e.g. Women's World Cup, WNBA, WTA, women's UFC/MMA such as Ronda Rousey / Miesha Tate / Amanda Nunes / Zhang Weili, female tennis such as Steffi Graf / Serena Williams / Sabalenka, Femení, Ladies, Women's gymnastics/swimming/skating).\n"
+                    "  2. Female singers, dancers, music videos, halftime/opening/closing shows or songs featuring women (e.g. Shakira, Nicki Minaj, Myriam Fares, Nora Fatehi, Anitta, Eden Ben Zaken, Rihanna, Beyoncé, Dua Lipa, Katy Perry, Jennifer Lopez, Karol G, official World Cup/club songs with female singers).\n"
+                    "  3. Female hosts, presenters, panelists, interviewers, or studio shows hosted by women (e.g. Kate Abdo, Kate Scott, Laura Woods, Rebecca Lowe, Mina Kimes, Malika Andrews, Molly Qerim — OMIT CBS Sports Golazo / UCL Today studio clips with Kate Abdo / Kate Scott!).\n"
+                    "  4. Non-sports family/lifestyle/entertainment/pop-culture clips featuring women or girls (e.g. Mom, wife, girlfriend, daughter, queen, female fans/pranks, music/dance).\n"
+                    "  ONLY KEEP pure men's sports matches, highlights, goals, saves, tactics, male athletes, male podcasts/interviews, and clean animal/nature clips (if allowed by the rule).\n"
+                    if wants_no_women else ""
+                )
+            )
             rubric = (
                 "CHANNEL BROWSE MODE: The user is browsing their selected channel(s) directly without a topic keyword.\n"
-                "ALL videos in this batch ALREADY belong to the user's chosen channel(s) — NEVER drop ANY video because of its channel name!\n"
-                "KEEP ALL legitimate videos/episodes (even 90%-100% of the batch!) — score them 7-10 by quality/interest.\n"
-                "ONLY drop gaming/FIFA (if requested) or clear violations of the User Modesty/Focus Rule (e.g. women's sports or female presenters if requested). NEVER artificially cap or prune valid channel episodes!\n"
-                "Write a crisp Hebrew reason (3-6 words) per kept video.\n"
+                "ALL items below belong to the user's selected channel(s), so NEVER drop an item merely because of its channel name.\n"
+                "Keep ONLY items that STRICTLY PASS the Highest-Priority Exclusion Rule above (score 6-10 by sports quality/interest), and STRICTLY OMIT from \"k\" every item that violates the rule or is gaming/off-topic.\n"
+                "Write a crisp Hebrew reason (3-6 words) per KEPT video.\n"
             ) if is_channel_browse else (
                 "IMPORTANT MULTI-CONCEPT SCORING RUBRIC (DO NOT require EVERY query word to appear in the same title!):\n"
-                "  * Score 9-10 (Top ~12%): Directly combines ALL core parts of the user's query.\n"
-                "  * Score 7-8 (Strong): Strongly covers most core concepts or the primary entity/angle of the query.\n"
-                "  * Score 5-6 (Related Gems): Quality video tightly relevant to ONE core angle of this theme (specific key figure, interview, podcast, or deep breakdown).\n"
-                "  * DROP (<5): Confused/similar-named wrong entity, gaming/FIFA/EA FC (unless asked), unrelated topics/celebrities, clickbait spam, or filter-rule violations.\n"
-                "Note: 'ללא דמויות אחרות' means no unrelated people/topics — directly relevant figures within the requested subject are WELCOME!\n"
-                "CRITICAL RECALL TARGET: Aim to keep ~12 to 24 valid items from this batch! If fewer than 12 items qualify for scores 7-10, actively include strong Tier 3 (score 5-6) related interviews, podcasts, breakdowns, or deep-dive videos so good videos are not over-pruned. Write a crisp Hebrew reason (3-6 words) per kept video.\n"
+                "  * Score 9-10 (Top ~12%): Directly combines ALL core parts of the user's query AND passes the Exclusion Rule.\n"
+                "  * Score 7-8 (Strong): Strongly covers most core concepts or the primary entity/angle of the query AND passes the Exclusion Rule.\n"
+                "  * Score 5-6 (Related Gems): Quality video tightly relevant to ONE core angle of this theme AND passes the Exclusion Rule.\n"
+                "  * OMIT FROM \"k\": Any Exclusion Rule violation, confused/similar-named wrong entity, gaming/FIFA/EA FC (unless asked), unrelated topics/celebrities, or clickbait spam.\n"
+                "Note: 'ללא דמויות אחרות' means no unrelated people/topics — directly relevant male sports figures within the requested subject are WELCOME!\n"
+                "RECALL TARGET (ONLY AMONG VALID ITEMS THAT PASS THE EXCLUSION RULE): Aim to keep ~12 to 24 valid items from this batch when available. Write a crisp Hebrew reason (3-6 words) per KEPT video.\n"
             )
             ai_prompt = (
                 f"Query=\"{query or 'N/A'}\" | Channel=\"{ch_hdr}\" | Type={content_type}\n"
                 + (f"Strategy: {ai_strategy_he}\n" if ai_strategy_he else "")
-                + f"User Modesty/Focus Rule: {filter_prompt}\n"
+                + strict_rule_block
                 + rubric
-                + "Return ONLY compact JSON: {\"k\": [[id, score, \"סיבה קצרה בעברית\"]]}\n"
+                + "Return ONLY compact JSON containing ONLY APPROVED items: {\"k\": [[id, score, \"סיבה קצרה בעברית\"]]}\n"
                 + f"Items: {json.dumps(compact, ensure_ascii=False)}"
             )
             return ai_router.call_json(ai_prompt, timeout_sec=24, stage=f"scorer_{offset // chunk_sz + 1}{attempt_tag}")
@@ -1776,6 +1791,8 @@ if filter_prompt:
                     elif offset <= idx_r < offset + sub_len:
                         real_idx = idx_r
                     else:
+                        continue
+                    if rs_r and any(bad_r in rs_r for bad_r in ("לא מתאים", "אינו מתאים", "אינה מתאימה", "לא עומד", "מפר את", "פסול", "לא ראוי", "לא צנוע")):
                         continue
                     score_map[real_idx] = min(10, max(4, sc_r))
                     if rs_r: reason_map[real_idx] = rs_r[:90]
