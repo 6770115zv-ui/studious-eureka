@@ -1906,6 +1906,7 @@ else:
                 if media_files:
                     label = f"{label} [SD Fallback]"
                 else:
+                    is_true_sd_only = False
                     proc = proc_sd
                     combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
                     low_comb = combined_out.lower()
@@ -1964,15 +1965,16 @@ else:
             short_err = trunc_err or (err_lines[-1][:140] if err_lines else f"exit={proc.returncode}")
             telemetry["attempts"].append({"n": att_idx, "label": label, "ok": False, "sec": att_sec, "err": short_err})
 
+            err_only_low = "\n".join(ln.lower() for ln in combined_out.splitlines() if "error:" in ln.lower())
             if (not il_geo_blocked) and ("sign in to confirm" not in low_comb) and ("available in your country" not in low_comb):
-                if any(k in low_comb for k in ("private video", "this video has been removed", "it was removed", "copyright", "account associated with this video has been terminated", "video is no longer available", "members-only", "channel's members", "join this channel to get access", "drm protected", "this live event will begin", "premieres in")):
+                if any(k in err_only_low for k in ("private video", "this video has been removed", "it was removed", "copyright", "account associated with this video has been terminated", "video is no longer available", "members-only", "channel's members", "join this channel to get access", "this video is drm protected", "this live event will begin", "premieres in")):
                     perm_unavail_reason = short_err
                     if not any_perm_unavail_reason:
                         any_perm_unavail_reason = short_err
                     break
 
             is_final_retry = bool(re.search(r"-r[5-9]\d*$", req_id))
-            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "HTTP Error 403: Forbidden", "HTTP Error 401: Unauthorized", "fragment 1 not found", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429", "Connection timed out after", "Address family for hostname not supported", "Failed to resolve", "Server returned 429 Too Many Requests")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available")) or bool(trunc_err))
+            is_api_403 = (not is_true_sd_only) and (any(k in combined_out for k in ("Unable to download API page: HTTP Error 403", "HTTP Error 403: Forbidden", "HTTP Error 401: Unauthorized", "fragment 1 not found", "Failed to extract any player response", "Only images are available for download", "The page needs to be reloaded", "HTTP Error 429", "Connection timed out after", "Address family for hostname not supported", "Failed to resolve", "Server returned 429 Too Many Requests")) or any(k in low_comb for k in ("this content isn't available", "this content isn\u2019t available", "requested format is not available")) or bool(trunc_err))
             if is_api_403:
                 api_403_fails += 1
             if (not has_custom_px) and (not il_geo_blocked) and (not is_final_retry) and api_403_fails >= 2:
