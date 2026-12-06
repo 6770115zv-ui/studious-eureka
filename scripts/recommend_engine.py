@@ -844,7 +844,7 @@ def resolve_channel(ch_raw: str):
                     )
                     if me: uc_id = me.group(1)
                 mt = re.search(r'<meta property="og:title" content="([^"]+)"', resp.text)
-                if mt and mt.group(1).strip(): name = mt.group(1).strip()
+                if mt and mt.group(1).strip(): name = _html_mod.unescape(mt.group(1).strip())
         except Exception: pass
     return base, uc_id, name
 
@@ -857,6 +857,8 @@ def fetch_playlist_browse(browse_id: str, ch_title: str, uc_id: str, max_pages: 
         walk_items(rp.json(), pv, pt)
         def _take(arr):
             for v in arr:
+                if len(collected) >= target_count:
+                    break
                 if v["id"] not in seen_vids:
                     seen_vids.add(v["id"]); v["channel"] = ch_title; v["channel_id"] = uc_id; collected.append(v)
         _take(pv); pages = 0
@@ -1295,6 +1297,7 @@ def fetch_recent_digest_for_channel(ch_tuple):
                 v["channel"] = c_name
                 v["channel_id"] = c_uc
                 v["source_q"] = c_name
+                v["is_digest_item"] = True
                 out_v.append(v)
     if c_uc:
         if playlist_mode == "streams":
@@ -1455,13 +1458,13 @@ for idx_pos, e in enumerate(raw):
         "views": parse_views_text(e.get("view_count") or 0), "likes": int(e.get("like_count") or 0),
         "upload_date": str(e.get("upload_date") or "").strip().replace("-", ""),
         "published_rel": str(e.get("published_rel") or ""), "max_height": 0, "orig_pos": idx_pos,
-        "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub") or e.get("is_post_link")), "is_post_link": bool(e.get("is_post_link")),
+        "source_q": str(e.get("source_q") or ""), "is_il_stub": bool(e.get("is_il_stub") or e.get("is_post_link")), "is_post_link": bool(e.get("is_post_link")), "is_digest_item": bool(e.get("is_digest_item")),
         "matched_date_op": bool(e.get("matched_date_op")), "duration": int(e.get("duration") or 0),
         "is_live": bool(e.get("is_live")), "is_members_only": bool(e.get("is_members_only")),
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
     })
 
-GAMING_RX = re.compile(r"\b(fifa\s*\d*|ea\s*fc\s*\d*|fc\s*2[4567]|efootball|pes\s*\d*|fc\s*mobile|dream\s*league|dls\s*\d*|football\s*manager|fm2[3456]|career\s*mode|pack\s*opening|fut\s*draft|sbc|ultimate\s*team|new\s*showtime|pesmaster|eafc|gameplay)\b", re.I)
+GAMING_RX = re.compile(r"\b(fifa\s*\d{2}\b|fifa\s+(?:mobile|ultimate|gameplay|career|pack|coins|points)|ea\s*fc\s*\d*|fc\s*2[4567]|efootball|pes\s*\d*|fc\s*mobile|dream\s*league|dls\s*\d*|football\s*manager|fm2[3456]|career\s*mode|pack\s*opening|fut\s*draft|sbc|ultimate\s*team|new\s*showtime|pesmaster|eafc|gameplay)\b", re.I)
 def _filter_noise(items):
     if no_gaming: items = [c for c in items if not GAMING_RX.search(f"{c['title']} {c['channel']}")]
     if exclude_terms: items = [c for c in items if not any(w in f"{c['title']} {c['channel']}".lower() for w in exclude_terms)]
@@ -1593,7 +1596,7 @@ if selected_pool:
     selected_pool = _filter_noise([c for c in selected_pool if not (c.get("is_il_stub") and str(c.get("title") or "").strip() == str(c.get("id") or "").strip())])
 
 if allowed_uc_ids:
-    selected_pool = [c for c in selected_pool if c.get("is_post_link") or c.get("channel_id") in allowed_uc_ids or str(c.get("channel") or "").strip().lower() in allowed_ch_names]
+    selected_pool = [c for c in selected_pool if c.get("is_post_link") or c.get("is_digest_item") or c.get("channel_id") in allowed_uc_ids or str(c.get("channel") or "").strip().lower() in allowed_ch_names]
 elif channel_input and resolved_ch and not resolved_ch.startswith("@"):
     matched_ch = [c for c in selected_pool if str(c.get("channel") or "").strip().lower() == resolved_ch.strip().lower()]
     if matched_ch: selected_pool = matched_ch
@@ -1648,6 +1651,14 @@ if filter_prompt:
     if not ai_router.has_any_provider():
         ai_status = "⚠️ סינון AI כבוי (חסר מפתח AI ב-Secrets)"
     elif selected_pool:
+        if sort_by == "date_desc":
+            selected_pool.sort(key=lambda x: (str(x.get("upload_date") or "00000000"), -int(x.get("orig_pos") or 0)), reverse=True)
+        elif sort_by == "date_asc":
+            selected_pool.sort(key=lambda x: (str(x.get("upload_date") or "99999999"), int(x.get("orig_pos") or 0)), reverse=False)
+        elif sort_by == "views":
+            selected_pool.sort(key=lambda x: (int(x.get("views") or 0), int(x.get("likes") or 0)), reverse=True)
+        elif sort_by == "likes":
+            selected_pool.sort(key=lambda x: (int(x.get("likes") or 0), int(x.get("views") or 0)), reverse=True)
         ai_slice = selected_pool[:min(len(selected_pool), min(630, max(max_results * 2, 165)))]
         ai_sent_total = len(ai_slice)
         for it_s in ai_slice:
@@ -1660,10 +1671,16 @@ if filter_prompt:
         def _score_ai_chunk(pair, attempt_tag=""):
             offset, sub_items = pair
             compact = [[i, str(it.get("title") or "")[:95], str(it.get("channel") or "")[:36], int(it.get("views") or 0)] for i, it in enumerate(sub_items)]
+            ch_hdr = (
+                f"MULTIPLE USER-SELECTED CHANNELS ({len(raw_ch_list)} channels — EVERY item in this batch is ALREADY verified from these chosen channels)"
+                if (is_channel_browse and is_multi_channel)
+                else (resolved_ch or "Any")
+            )
             rubric = (
-                "CHANNEL BROWSE MODE: The user is browsing this specific channel directly without a topic keyword.\n"
-                "KEEP ALL legitimate videos/episodes from this channel (even 95%-100% of the batch!) — score them 7-10 by quality/interest.\n"
-                "ONLY drop gaming/FIFA (if requested), off-channel spam, or clear violations of the User Modesty/Focus Rule. NEVER artificially cap or prune valid channel episodes!\n"
+                "CHANNEL BROWSE MODE: The user is browsing their selected channel(s) directly without a topic keyword.\n"
+                "ALL videos in this batch ALREADY belong to the user's chosen channel(s) — NEVER drop ANY video because of its channel name!\n"
+                "KEEP ALL legitimate videos/episodes (even 90%-100% of the batch!) — score them 7-10 by quality/interest.\n"
+                "ONLY drop gaming/FIFA (if requested) or clear violations of the User Modesty/Focus Rule (e.g. women's sports or female presenters if requested). NEVER artificially cap or prune valid channel episodes!\n"
                 "Write a crisp Hebrew reason (3-6 words) per kept video.\n"
             ) if is_channel_browse else (
                 "IMPORTANT MULTI-CONCEPT SCORING RUBRIC (DO NOT require EVERY query word to appear in the same title!):\n"
@@ -1675,7 +1692,7 @@ if filter_prompt:
                 "CRITICAL RECALL TARGET: Aim to keep ~12 to 24 valid items from this batch! If fewer than 12 items qualify for scores 7-10, actively include strong Tier 3 (score 5-6) related interviews, podcasts, breakdowns, or deep-dive videos so good videos are not over-pruned. Write a crisp Hebrew reason (3-6 words) per kept video.\n"
             )
             ai_prompt = (
-                f"Query=\"{query or 'N/A'}\" | Channel=\"{resolved_ch or 'Any'}\" | Type={content_type}\n"
+                f"Query=\"{query or 'N/A'}\" | Channel=\"{ch_hdr}\" | Type={content_type}\n"
                 + (f"Strategy: {ai_strategy_he}\n" if ai_strategy_he else "")
                 + f"User Modesty/Focus Rule: {filter_prompt}\n"
                 + rubric
@@ -1794,7 +1811,7 @@ HE_POST = [
     ('\\bSKILLS\\b', "מהלכים"),
     ('\\b(?:GOALS|GOLES)\\b', "שערים"),
     ('\\bFINAL\\b', "גמר"),
-    ('\\bVS\\.?\\b', "נגד"),
+    ('\\bVS\\b\\.?', "נגד"),
     ('\\bLIVESTREAM\\b', "שידור חי"),
     ('\\bINTERVIEW\\b', "ראיון"),
     ('\\b(?:TRAINING|ENTRENAMIENTO)\\b', "אימון"),
@@ -1853,7 +1870,7 @@ HE_POST = [
     ("\\bAvdija\\b|אבדיג['’]ה", "אבדיה"),
     ('קאן\\s*11', "כאן 11"),
     ('פ[֑-ׇ]*נ[֑-ׇ]*י[֑-ׇ]*נ[֑-ׇ]*ה', "פנינה"),
-    ('\\bדגשים\\b|\\bהבהרה\\b|\\bהבהרות\\b|הבולטים של|נקודות השיא', "תקציר"),
+    ('\\bדגשים\\b|\\bמדגיש\\b|\\bהיילייטס\\b|\\bהבהרה\\b|\\bהבהרות\\b|הבולטים של|נקודות השיא', "תקציר"),
     ('עיר האדם|עיר גבר|מאן\\s+סיטי', "מנצ'סטר סיטי"),
     ('מאן\\s+יוטד', "מנצ'סטר יונייטד"),
     ('התאמה מלאה|מסיבה מלאה', "משחק מלא"),
@@ -1959,7 +1976,7 @@ def translate_one_pure_he(orig_s: str, deadline: float = 0.0) -> str:
             if tr_sp and count_foreign_alpha(tr_sp) < count_foreign_alpha(sp):
                 rebuilt = rebuilt.replace(sp, polish_he(tr_sp), 1)
         if count_foreign_alpha(rebuilt) < best_sc: best = polish_he(rebuilt)
-    return best
+    return best if count_foreign_alpha(best) < count_foreign_alpha(orig_s) else orig_s
 
 if translate_titles and pool:
     need_tr = []
@@ -2083,7 +2100,7 @@ if not suggested_searches and (clean_q or resolved_ch):
     suggested_searches = [f"{bt} {yr}", f"{bt} ניתוח מעמיק", f"{bt} סיכום", f"{bt} ראיון", f"{bt} פודקאסט", f"{bt} מלא", f"{bt} הסבר", f"{bt} דוקומנטרי"]
 
 for item in pool:
-    for k in ("orig_pos", "source_q", "is_il_stub", "is_post_link", "matched_date_op", "channel_id"): item.pop(k, None)
+    for k in ("orig_pos", "source_q", "is_il_stub", "is_post_link", "is_digest_item", "matched_date_op", "channel_id"): item.pop(k, None)
     rd = str(item.get("upload_date") or "").strip()
     item["date_formatted"] = f"{rd[6:8]}/{rd[4:6]}/{rd[0:4]}" if (len(rd) == 8 and rd.isdigit()) else item.get("published_rel", "")
     mh = int(item.get("max_height") or 0)
